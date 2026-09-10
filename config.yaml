@@ -1,0 +1,30 @@
+name: EOS Connect ESA Compare
+version: "0.3.38-esa.1"
+slug: eos_connect_esa_compare
+description: Passive comparison build with industrial recent-load forecasting
+url: https://github.com/maxus-git/EOS_connect
+stage: experimental
+startup: application
+boot: manual
+init: false
+arch:
+  - amd64
+  - aarch64
+homeassistant_api: false
+hassio_api: false
+host_network: false
+webui: http://[HOST]:[PORT:8081]
+ports:
+  8081/tcp: 18081
+ports_description:
+  8081/tcp: EOS Connect ESA comparison dashboard
+environment:
+  HASSIO: "1"
+options:
+  web_port: 8081
+  time_zone: Europe/Vienna
+  log_level: info
+schema:
+  web_port: port
+  time_zone: str
+  log_level: list(debug|info|warning|error)

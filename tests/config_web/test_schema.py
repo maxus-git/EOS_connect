@@ -29,6 +29,27 @@ class TestConfigSchema:
         """Should return None for unknown key."""
         assert self.schema.get("nonexistent.key") is None
 
+    @pytest.mark.parametrize(
+        "key, maximum",
+        [
+            ("battery.max_charge_power_w", 500000),
+            ("inverter.max_grid_charge_rate", 500000),
+            ("inverter.max_pv_charge_rate", 500000),
+            ("eos.local_evopt_max_grid_import_w", 1000000),
+        ],
+    )
+    def test_industrial_power_limits_are_exported_to_ui_schema(self, key, maximum):
+        assert self.schema.get(key).validation["max"] == maximum
+
+    def test_recent_blend_configuration_is_in_schema(self):
+        assert self.schema.get("load.forecast_mode").validation["choices"] == [
+            "historic_weekday",
+            "recent_blend",
+        ]
+        assert self.schema.get("load.recent_window_minutes").default == 5
+        assert self.schema.get("load.background_window_hours").default == 24
+        assert self.schema.get("load.fallback_power_w").default == 400000
+
     def test_sections_are_ordered(self):
         """Sections should come back in registration order."""
         sections = self.schema.sections()

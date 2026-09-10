@@ -1,5 +1,9 @@
 FROM python:3.13-slim
 
+ARG BUILD_VERSION
+ARG BUILD_ARCH
+LABEL io.hass.version="${BUILD_VERSION}" io.hass.type="app" io.hass.arch="${BUILD_ARCH}" org.opencontainers.image.title="EOS Connect ESA Compare" org.opencontainers.image.source="https://github.com/maxus-git/EOS_connect"
+
 # Set the working directory
 WORKDIR /app
 

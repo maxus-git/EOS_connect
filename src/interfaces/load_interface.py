@@ -37,6 +37,16 @@ class LoadInterface:
         self.load_sensor = config.get("load_sensor", "")
         self.car_charge_load_sensor = config.get("car_charge_load_sensor", "")
         self.additional_load_1_sensor = config.get("additional_load_1_sensor", "")
+        self.forecast_mode = config.get("forecast_mode", "historic_weekday")
+        self.recent_window_minutes = max(1, int(config.get("recent_window_minutes", 5)))
+        self.background_window_hours = max(
+            1, int(config.get("background_window_hours", 24))
+        )
+        self.fallback_power_w = max(0.0, float(config.get("fallback_power_w", 400000)))
+        self.last_forecast_metadata = {
+            "mode": self.forecast_mode,
+            "fallback_used": False,
+        }
         raw_token = config.get("access_token", "")
         # Strip leading/trailing whitespace that can be introduced by YAML >- block
         # scalar style when long tokens wrap across multiple lines
@@ -849,10 +859,11 @@ class LoadInterface:
                     debug_url,
                 )
 
-            # Sanity check: filter out implausible values
-            if energy_wh < 0 or energy_wh > 100000:
+            # Invalid values are rejected, but high industrial loads are legitimate.
+            # In particular, 700 kW produces 175 kWh in a 15-minute interval.
+            if not math.isfinite(energy_wh) or energy_wh < 0:
                 logger.info(
-                    "[LOAD-IF] Outlier detected in load profile: %s Wh at %s."
+                    "[LOAD-IF] Invalid value detected in load profile: %s Wh at %s."
                     + " Value replaced with 0.",
                     energy_wh,
                     current_time_slot,
@@ -877,6 +888,152 @@ class LoadInterface:
                 end_time,
             )
         return load_profile
+
+    def _as_utc(self, value):
+        """Return a datetime on one absolute UTC timeline, including across DST."""
+        if isinstance(value, str):
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if value.tzinfo is None:
+            # astimezone() applies the host's local timezone to naive datetimes.
+            value = value.astimezone()
+        return value.astimezone(timezone.utc)
+
+    def _normalise_power_history(self, history):
+        """Parse history without turning missing, negative, or invalid states into zero."""
+        samples = []
+        for entry in history or []:
+            try:
+                timestamp = self._as_utc(entry["last_updated"])
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            power_w = None
+            try:
+                candidate = float(entry.get("state"))
+                if math.isfinite(candidate) and candidate >= 0:
+                    power_w = candidate
+            except (TypeError, ValueError):
+                pass
+            samples.append((timestamp, power_w))
+
+        # HA and openHAB have differed in ordering over time. Sorting also makes
+        # restarts and duplicate recorder rows deterministic.
+        samples.sort(key=lambda item: item[0])
+        return samples
+
+    @staticmethod
+    def _time_weighted_average(samples, window_start, window_end):
+        """Average valid stepwise power segments, excluding invalid gaps entirely."""
+        weighted_power_seconds = 0.0
+        valid_seconds = 0.0
+        for index, (sample_time, power_w) in enumerate(samples):
+            next_time = (
+                samples[index + 1][0] if index + 1 < len(samples) else window_end
+            )
+            segment_start = max(sample_time, window_start)
+            segment_end = min(next_time, window_end)
+            duration = (segment_end - segment_start).total_seconds()
+            if power_w is None or duration <= 0:
+                continue
+            weighted_power_seconds += power_w * duration
+            valid_seconds += duration
+
+        if valid_seconds <= 0:
+            return None, 0.0
+        return weighted_power_seconds / valid_seconds, valid_seconds
+
+    def _create_recent_blend_profile(self, tgt_duration, now=None):
+        """Build a load forecast from one history request and two weighted means."""
+        if tgt_duration <= 0:
+            return []
+
+        if now is None:
+            now = (
+                datetime.now(self.time_zone)
+                if self.time_zone
+                else datetime.now().astimezone()
+            )
+        now_utc = self._as_utc(now)
+        history_hours = max(
+            self.background_window_hours,
+            self.recent_window_minutes / 60.0,
+        )
+        history_start = now_utc - timedelta(hours=history_hours)
+        history = self.fetch_historical_energy_data(
+            self.load_sensor, history_start, now_utc
+        )
+        samples = self._normalise_power_history(history)
+
+        short_start = now_utc - timedelta(minutes=self.recent_window_minutes)
+        background_start = now_utc - timedelta(hours=self.background_window_hours)
+        short_mean, short_seconds = self._time_weighted_average(
+            samples, short_start, now_utc
+        )
+        background_mean, background_seconds = self._time_weighted_average(
+            samples, background_start, now_utc
+        )
+
+        fallback_used = short_mean is None and background_mean is None
+        if fallback_used:
+            short_mean = background_mean = self.fallback_power_w
+            logger.warning(
+                "[LOAD-IF] RECENT_BLEND FALLBACK ACTIVE: no valid load history for "
+                "'%s'; using clearly marked fallback %.0f W. | Config: #load",
+                self.load_sensor,
+                self.fallback_power_w,
+            )
+        else:
+            if short_mean is None:
+                short_mean = background_mean
+            if background_mean is None:
+                background_mean = short_mean
+
+        # Forecast arrays are indexed from local midnight. Slots before the current
+        # one are retained for the optimizer's start_solution index but are not used.
+        wall_now = (
+            now.astimezone(self.time_zone) if now.tzinfo and self.time_zone else now
+        )
+        seconds_since_midnight = (
+            wall_now.hour * 3600 + wall_now.minute * 60 + wall_now.second
+        )
+        current_slot = seconds_since_midnight // self.time_frame_base
+        interval_hours = self.time_frame_base / 3600.0
+        profile = []
+        for slot in range(tgt_duration):
+            lead_hours = max(0.0, (slot - current_slot) * interval_hours)
+            if lead_hours <= 1.0:
+                forecast_power_w = short_mean
+            elif lead_hours < 6.0:
+                blend = (lead_hours - 1.0) / 5.0
+                forecast_power_w = short_mean + blend * (background_mean - short_mean)
+            else:
+                forecast_power_w = background_mean
+            profile.append(round(forecast_power_w * interval_hours, 4))
+
+        self.last_forecast_metadata = {
+            "mode": "recent_blend",
+            "generated_at": now_utc.isoformat(),
+            "short_average_w": round(short_mean, 4),
+            "background_average_w": round(background_mean, 4),
+            "short_valid_seconds": short_seconds,
+            "background_valid_seconds": background_seconds,
+            "fallback_power_w": self.fallback_power_w,
+            "fallback_used": fallback_used,
+        }
+        logger.info(
+            "[LOAD-IF] recent_blend forecast: short=%.1f W (%ds), "
+            "background=%.1f W (%ds), fallback=%s",
+            short_mean,
+            short_seconds,
+            background_mean,
+            background_seconds,
+            fallback_used,
+        )
+        return profile
+
+    def get_last_forecast_metadata(self):
+        """Expose forecast provenance for logs, diagnostics, and future dashboards."""
+        return dict(self.last_forecast_metadata)
 
     def __create_load_profile_weekdays(self):
         """
@@ -1046,6 +1203,8 @@ class LoadInterface:
                     self.src,
                 )
                 return self._get_default_profile()[:tgt_duration]
+            if self.forecast_mode == "recent_blend":
+                return self._create_recent_blend_profile(tgt_duration, start_time)
             return self.__create_load_profile_weekdays()
 
         logger.error(

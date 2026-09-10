@@ -66,6 +66,9 @@ Supported data sources and integrations:
 
 ## Quick Start
 
+For the ESA 100–700 kW industrial-load variant and its passive local add-on, see
+[the industrial load forecast deployment guide](docs/industrial-load-forecast.md).
+
 ### Home Assistant Installation (Recommended)
 1. **Requirements:**
    - Home Assistant (latest version recommended)

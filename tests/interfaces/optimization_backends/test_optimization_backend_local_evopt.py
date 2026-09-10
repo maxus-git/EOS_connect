@@ -509,6 +509,41 @@ class TestGridLimits:
                 f"grid_import[{i}]={wh:.2f} Wh exceeds hard limit {max_wh_per_slot:.0f} Wh"
             )
 
+    def test_industrial_battery_exceeds_100_kw_within_340_kw_and_755_kw_limits(self):
+        """A 1 MW load can use the large battery without violating either limit."""
+        dt = [900]
+        battery = BatteryConfig(
+            s_min=0,
+            s_max=1000000,
+            s_initial=1000000,
+            c_min=0,
+            c_max=340000,
+            d_max=340000,
+            p_a=0,
+            charge_from_grid=True,
+            discharge_to_grid=False,
+        )
+        time_series = TimeSeriesData(
+            dt=dt,
+            gt=[250000],
+            ft=[0],
+            p_N=[0.0003],
+            p_E=[0.00008],
+        )
+        optimizer = Optimizer(
+            strategy=OptimizationStrategy(),
+            grid=GridConfig(p_max_imp=755000),
+            batteries=[battery],
+            time_series=time_series,
+        )
+
+        result = optimizer.solve()
+
+        discharge_wh = result["batteries"][0]["discharging_power"][0]
+        assert result["status"] == "Optimal"
+        assert 25000 < discharge_wh <= 85000  # >100 kW and <=340 kW for 15 min
+        assert result["grid_import"][0] <= 188750.01  # 755 kW for 15 min
+
     def test_tight_m_includes_grid_flow_energy(self, berlin_tz):
         """
         Test that Big-M constant includes grid flow energy to prevent spurious Infeasible.
@@ -797,6 +832,27 @@ class TestOptimizationInterfaceSelection:
         interface = OptimizationInterface(config, 3600, berlin_tz)
         assert interface.backend_type == "local_evopt"
         assert isinstance(interface.backend, LocalEVOptBackend)
+
+    def test_755_kw_grid_limit_is_independent_of_340_kw_battery_limit(self, berlin_tz):
+        from src.interfaces.optimization_interface import OptimizationInterface
+
+        config = {
+            "source": "local_evopt",
+            "server": "localhost",
+            "port": 8503,
+            "local_evopt_max_grid_import_w": 755000,
+            "local_evopt_max_grid_export_w": 0,
+        }
+        interface = OptimizationInterface(
+            config,
+            900,
+            berlin_tz,
+            inverter_max_grid_charge_rate_w=340000,
+            inverter_max_pv_charge_rate_w=340000,
+        )
+
+        assert interface.backend.max_grid_import_w == 755000
+        assert interface.inverter_max_grid_charge_rate_w == 340000
 
     def test_backend_selection_eos_server_unchanged(self, berlin_tz):
         """eos_server selection still works after adding local_evopt."""

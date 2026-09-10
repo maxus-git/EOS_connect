@@ -192,6 +192,48 @@ class TestConfigAPI:
         data = resp.get_json()
         assert data["valid"] is False
 
+    @pytest.mark.parametrize(
+        "key, accepted, rejected",
+        [
+            ("battery.max_charge_power_w", 340000, 500001),
+            ("inverter.max_grid_charge_rate", 340000, 500001),
+            ("inverter.max_pv_charge_rate", 340000, 500001),
+            ("eos.local_evopt_max_grid_import_w", 755000, 1000001),
+        ],
+    )
+    def test_industrial_power_limit_boundaries(self, client, key, accepted, rejected):
+        ok = client.put(
+            "/api/config/",
+            data=json.dumps({key: accepted}),
+            content_type="application/json",
+        )
+        assert ok.status_code == 200
+
+        too_high = client.put(
+            "/api/config/",
+            data=json.dumps({key: rejected}),
+            content_type="application/json",
+        )
+        assert too_high.status_code == 422
+
+    def test_recent_blend_settings_round_trip_through_backup_import(self, client):
+        settings = {
+            "load.forecast_mode": "recent_blend",
+            "load.recent_window_minutes": 5,
+            "load.background_window_hours": 24,
+            "load.fallback_power_w": 400000,
+        }
+        imported = client.post(
+            "/api/config/import",
+            data=json.dumps(settings),
+            content_type="application/json",
+        )
+        assert imported.status_code == 200
+        assert imported.get_json()["imported"] == 4
+
+        exported = client.get("/api/config/export").get_json()
+        assert {key: exported[key] for key in settings} == settings
+
     def test_export(self, client):
         """GET /api/config/export should return all store data."""
         resp = client.get("/api/config/export")
