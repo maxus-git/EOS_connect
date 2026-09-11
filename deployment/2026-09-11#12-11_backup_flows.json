@@ -1,0 +1,1248 @@
+[
+    {
+        "id": "sdn_tab",
+        "type": "tab",
+        "label": "Smart Dog NEU",
+        "disabled": false,
+        "info": "MQTT-geführte SmartDog-Regelung. Vor Aktivierung altes EOS-MQTT und alten SmartDog-Flow deaktivieren.",
+        "env": []
+    },
+    {
+        "id": "sdn_comment_read",
+        "type": "comment",
+        "z": "sdn_tab",
+        "name": "1. Modbus lesen – 9 Blocksequenzen",
+        "info": "Alle Batterie-Leistungswerte werden direkt nach dem Lesen von kW nach W umgerechnet.",
+        "x": 180,
+        "y": 40,
+        "wires": []
+    },
+    {
+        "id": "sdn_poll",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "Alle Register alle 2 s",
+        "props": [
+            {
+                "p": "payload"
+            }
+        ],
+        "repeat": "2",
+        "crontab": "",
+        "once": true,
+        "onceDelay": 1,
+        "topic": "",
+        "payload": "",
+        "payloadType": "date",
+        "x": 150,
+        "y": 100,
+        "wires": [
+            [
+                "sdn_sequencer"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_sequencer",
+        "type": "modbus-flex-sequencer",
+        "z": "sdn_tab",
+        "name": "SmartDog Registerblöcke",
+        "sequences": [
+            {
+                "name": "plant_limits",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "40000",
+                "quantity": "8"
+            },
+            {
+                "name": "direct_marketer_active",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "40014",
+                "quantity": "2"
+            },
+            {
+                "name": "plant_power",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "40024",
+                "quantity": "6"
+            },
+            {
+                "name": "battery_state",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "40038",
+                "quantity": "2"
+            },
+            {
+                "name": "reactive_power",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "40050",
+                "quantity": "2"
+            },
+            {
+                "name": "chp_power",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "40082",
+                "quantity": "2"
+            },
+            {
+                "name": "battery_live",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "41000",
+                "quantity": "8"
+            },
+            {
+                "name": "battery_counters",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "41023",
+                "quantity": "8"
+            },
+            {
+                "name": "battery_setpoints",
+                "unitid": "2",
+                "fc": "FC3",
+                "address": "41046",
+                "quantity": "8"
+            }
+        ],
+        "server": "94066e36157b6603",
+        "showStatusActivities": false,
+        "showErrors": true,
+        "showWarnings": true,
+        "logIOActivities": false,
+        "useIOFile": false,
+        "ioFile": "",
+        "useIOForPayload": false,
+        "emptyMsgOnFail": true,
+        "keepMsgProperties": true,
+        "delayOnStart": true,
+        "startDelayTime": "1",
+        "x": 390,
+        "y": 100,
+        "wires": [
+            [
+                "sdn_decoder"
+            ],
+            [
+                "sdn_read_response"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_decoder",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "22 Registerwerte dekodieren",
+        "func": "const request = msg.modbusRequest || {};\nconst address = Number(request.address ?? msg.address);\nconst registers = Array.isArray(msg.payload)\n    ? msg.payload\n    : (msg.responseBuffer && Array.isArray(msg.responseBuffer.data)\n        ? msg.responseBuffer.data\n        : null);\n\nconst layouts = {\"40000\":[[\"gridExportW\",40000,\"s32\",0,1,\"W\"],[\"generatedPowerW\",40002,\"s32\",2,1,\"W\"],[\"directMarketerMaxPowerW\",40004,\"s32\",4,1,\"W\"],[\"supplierMaxPowerW\",40006,\"s32\",6,1,\"W\"]],\"40014\":[[\"directMarketerActive\",40014,\"s32\",0,1,null]],\"40024\":[[\"gridImportW\",40024,\"s32\",0,1,\"W\"],[\"loadPowerW\",40026,\"s32\",2,1,\"W\"],[\"selfConsumptionW\",40028,\"s32\",4,1,\"W\"]],\"40038\":[[\"batteryStatePct\",40038,\"s32\",0,1,\"%\"]],\"40050\":[[\"gridReactivePowerVar\",40050,\"s32\",0,1,\"VAr\"]],\"40082\":[[\"chpPowerW\",40082,\"s32\",0,1,\"W\"]],\"41000\":[[\"batteryNominalPowerW\",41000,\"f32\",0,1000,\"W\"],[\"batteryNominalCapacityKWh\",41002,\"f32\",2,1,\"kWh\"],[\"batteryPowerW\",41004,\"f32\",4,1000,\"W\"],[\"batterySocPct\",41006,\"u16\",6,1,\"%\"],[\"batterySohPct\",41007,\"u16\",7,1,\"%\"]],\"41023\":[[\"batteryChargedWh\",41023,\"u64\",0,1,\"Wh\"],[\"batteryDischargedWh\",41027,\"u64\",4,1,\"Wh\"]],\"41046\":[[\"minDischargePct\",41046,\"f32\",0,1,\"%\"],[\"maxDischargePct\",41048,\"f32\",2,1,\"%\"],[\"minChargePct\",41050,\"f32\",4,1,\"%\"],[\"maxChargePct\",41052,\"f32\",6,1,\"%\"]]};\n\nconst fields = layouts[address];\nif (!fields || !registers) {\n    node.warn(\"Unbekannte oder leere Modbus-Antwort für Startadresse \" + address);\n    return null;\n}\n\nconst required = Math.max(...fields.map(field => field[3] + (field[2] === \"u64\" ? 4 : field[2] === \"u16\" ? 1 : 2)));\nif (registers.length < required) {\n    node.warn(\"Zu kurze Modbus-Antwort für \" + address + \": \" + registers.length + \" statt \" + required + \" Register\");\n    return null;\n}\n\nconst buffer = Buffer.alloc(registers.length * 2);\nfor (let i = 0; i < registers.length; i++) {\n    const register = Number(registers[i]);\n    if (!Number.isInteger(register) || register < 0 || register > 65535) {\n        node.warn(\"Ungültiges Register an Offset \" + i + \" für \" + address);\n        return null;\n    }\n    buffer.writeUInt16BE(register, i * 2);\n}\n\nfunction decode(type, offset) {\n    const byteOffset = offset * 2;\n    if (type === \"s32\") return buffer.readInt32BE(byteOffset);\n    if (type === \"u16\") return buffer.readUInt16BE(byteOffset);\n    if (type === \"f32\") return buffer.readFloatBE(byteOffset);\n    if (type === \"u64\") return buffer.readBigUInt64BE(byteOffset).toString();\n    throw new Error(\"Nicht unterstützter Datentyp \" + type);\n}\n\nconst decodedMessages = [];\nfor (const [topic, register, type, offset, factor, unit] of fields) {\n    let value = decode(type, offset);\n    if (type !== \"u64\") {\n        value = Number(value) * Number(factor);\n        if (!Number.isFinite(value)) {\n            node.warn(\"Ungültiger Wert aus Register \" + register);\n            return null;\n        }\n    }\n    decodedMessages.push({topic, payload: value, register, unit});\n}\nfor (const decoded of decodedMessages) node.send(decoded);\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 650,
+        "y": 100,
+        "wires": [
+            [
+                "sdn_measurement_switch",
+                "sdn_measurement_debug"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_measurement_switch",
+        "type": "switch",
+        "z": "sdn_tab",
+        "name": "Regel- und Telemetriewerte",
+        "property": "topic",
+        "propertyType": "msg",
+        "rules": [
+            {
+                "t": "eq",
+                "v": "gridImportW",
+                "vt": "str"
+            },
+            {
+                "t": "eq",
+                "v": "loadPowerW",
+                "vt": "str"
+            },
+            {
+                "t": "eq",
+                "v": "batteryNominalPowerW",
+                "vt": "str"
+            },
+            {
+                "t": "eq",
+                "v": "batteryPowerW",
+                "vt": "str"
+            },
+            {
+                "t": "eq",
+                "v": "batterySocPct",
+                "vt": "str"
+            },
+            {
+                "t": "eq",
+                "v": "gridExportW",
+                "vt": "str"
+            },
+            {
+                "t": "eq",
+                "v": "generatedPowerW",
+                "vt": "str"
+            }
+        ],
+        "checkall": "true",
+        "repair": false,
+        "outputs": 7,
+        "x": 920,
+        "y": 100,
+        "wires": [
+            [
+                "sdn_controller",
+                "ec2996e52efec169",
+                "sdn_telemetry"
+            ],
+            [
+                "sdn_helper_load",
+                "sdn_telemetry",
+                "29f029518dad11b0"
+            ],
+            [
+                "sdn_controller"
+            ],
+            [
+                "sdn_controller",
+                "sdn_helper_battery_power",
+                "sdn_telemetry",
+                "bc20481da974627d"
+            ],
+            [
+                "sdn_helper_battery_soc",
+                "sdn_telemetry",
+                "6690b98140861571"
+            ],
+            [
+                "bb17ea81c8bc26ca",
+                "sdn_telemetry"
+            ],
+            [
+                "sdn_telemetry"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_measurement_debug",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "Alle 22 Messwerte",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "true",
+        "targetType": "full",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 890,
+        "y": 160,
+        "wires": []
+    },
+    {
+        "id": "sdn_read_response",
+        "type": "modbus-response",
+        "z": "sdn_tab",
+        "name": "Modbus-Leseantwort",
+        "registerShowMax": 20,
+        "x": 650,
+        "y": 160,
+        "wires": []
+    },
+    {
+        "id": "sdn_comment_mqtt",
+        "type": "comment",
+        "z": "sdn_tab",
+        "name": "2. EOS MQTT – retained + Offline-Sperre",
+        "info": "Ohne online-Status und beide Sollwerte bleiben Laden und Entladen gesperrt.",
+        "x": 200,
+        "y": 260,
+        "wires": []
+    },
+    {
+        "id": "sdn_mqtt_charge",
+        "type": "mqtt in",
+        "z": "sdn_tab",
+        "name": "EOS AC-Ladeanforderung",
+        "topic": "eos_connect/control/eos_ac_charge_demand",
+        "qos": "1",
+        "datatype": "auto-detect",
+        "broker": "00969d63d3664c5d",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 150,
+        "y": 300,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_mqtt_discharge",
+        "type": "mqtt in",
+        "z": "sdn_tab",
+        "name": "EOS Entladefreigabe",
+        "topic": "eos_connect/control/eos_discharge_allowed",
+        "qos": "1",
+        "datatype": "auto-detect",
+        "broker": "00969d63d3664c5d",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 140,
+        "y": 360,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_mqtt_status",
+        "type": "mqtt in",
+        "z": "sdn_tab",
+        "name": "EOS Status",
+        "topic": "eos_connect/status",
+        "qos": "1",
+        "datatype": "auto-detect",
+        "broker": "00969d63d3664c5d",
+        "nl": false,
+        "rap": true,
+        "rh": 0,
+        "inputs": 0,
+        "x": 110,
+        "y": 420,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_mqtt_connection_status",
+        "type": "status",
+        "z": "sdn_tab",
+        "name": "MQTT-Verbindungsstatus",
+        "scope": [
+            "sdn_mqtt_charge",
+            "sdn_mqtt_discharge",
+            "sdn_mqtt_status"
+        ],
+        "x": 150,
+        "y": 500,
+        "wires": [
+            [
+                "sdn_mqtt_connection_guard"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_mqtt_connection_guard",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "Broker getrennt → offline",
+        "func": "const status = msg.status || {};\n// A green MQTT-node status only means \"connected to the broker\"; EOS must still\n// publish its own retained online state. Every other connection state is unsafe.\nif (status.fill === \"green\") return null;\nreturn {\n    topic: \"eos_connect/status\",\n    payload: \"offline\",\n    mqttConnectionStatus: status.text || \"missing\"\n};",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 410,
+        "y": 500,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_mqtt_gate",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "EOS online + beide Sollwerte?",
+        "func": "let state = context.get(\"state\") || {\n    online: false,\n    chargeSeen: false,\n    dischargeSeen: false,\n    chargeAllowed: false,\n    dischargeAllowed: false\n};\n\nfunction boolValue(value) {\n    if (typeof value === \"boolean\") return value;\n    if (typeof value === \"string\") {\n        const normalized = value.trim().toLowerCase();\n        if (normalized === \"true\") return true;\n        if (normalized === \"false\") return false;\n    }\n    return null;\n}\n\nfunction numberValue(value) {\n    if (typeof value === \"number\") return Number.isFinite(value) ? value : null;\n    if (typeof value === \"string\" && value.trim() !== \"\") {\n        const parsed = Number(value);\n        return Number.isFinite(parsed) ? parsed : null;\n    }\n    return null;\n}\n\nlet invalidControl = false;\n\nif (msg.topic === \"eos_connect/status\") {\n    state.online = String(msg.payload ?? \"\").trim().toLowerCase() === \"online\";\n    if (!state.online) {\n        // A new online session must provide both setpoints again. This prevents\n        // cached values from being released ahead of reconnect publications.\n        state.chargeSeen = false;\n        state.dischargeSeen = false;\n    }\n} else if (msg.topic === \"eos_connect/control/eos_ac_charge_demand\") {\n    const demand = numberValue(msg.payload);\n    state.chargeSeen = demand !== null;\n    state.chargeAllowed = demand !== null && demand > 0;\n    invalidControl = demand === null;\n    if (invalidControl) node.warn(\"Ungültige EOS-AC-Ladeanforderung: \" + msg.payload);\n} else if (msg.topic === \"eos_connect/control/eos_discharge_allowed\") {\n    const allowed = boolValue(msg.payload);\n    state.dischargeSeen = allowed !== null;\n    state.dischargeAllowed = allowed === true;\n    invalidControl = allowed === null;\n    if (invalidControl) node.warn(\"Ungültige EOS-Entladefreigabe: \" + msg.payload);\n} else {\n    node.warn(\"Unbekanntes EOS-MQTT-Topic: \" + msg.topic);\n    return null;\n}\n\ncontext.set(\"state\", state);\n\nif (invalidControl) {\n    node.status({fill: \"red\", shape: \"dot\", text: \"Ungültiger EOS-Sollwert – Laden/Entladen gesperrt\"});\n    return [\n        {topic: \"ladenFreigabe\", payload: false},\n        {topic: \"entladenFreigabe\", payload: false}\n    ];\n}\n\nif (!state.online) {\n    node.status({fill: \"red\", shape: \"dot\", text: \"EOS offline – Laden/Entladen gesperrt\"});\n    return [\n        {topic: \"ladenFreigabe\", payload: false},\n        {topic: \"entladenFreigabe\", payload: false}\n    ];\n}\n\nif (!state.chargeSeen || !state.dischargeSeen) {\n    node.status({fill: \"yellow\", shape: \"ring\", text: \"Warte auf beide retained Sollwerte\"});\n    return null;\n}\n\nnode.status({\n    fill: \"green\",\n    shape: \"dot\",\n    text: \"EOS online | Laden \" + (state.chargeAllowed ? \"EIN\" : \"AUS\") +\n        \" | Entladen \" + (state.dischargeAllowed ? \"EIN\" : \"AUS\")\n});\nreturn [\n    {topic: \"ladenFreigabe\", payload: state.chargeAllowed},\n    {topic: \"entladenFreigabe\", payload: state.dischargeAllowed}\n];",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "context.set(\"state\", {\n    online: false,\n    chargeSeen: false,\n    dischargeSeen: false,\n    chargeAllowed: false,\n    dischargeAllowed: false\n});\nnode.send([\n    {topic: \"ladenFreigabe\", payload: false},\n    {topic: \"entladenFreigabe\", payload: false}\n]);",
+        "finalize": "",
+        "libs": [],
+        "x": 500,
+        "y": 360,
+        "wires": [
+            [
+                "sdn_controller",
+                "sdn_control_debug"
+            ],
+            [
+                "sdn_controller",
+                "sdn_control_debug"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_control_debug",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "EOS-Freigaben",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "true",
+        "targetType": "full",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 760,
+        "y": 420,
+        "wires": []
+    },
+    {
+        "id": "sdn_comment_control",
+        "type": "comment",
+        "z": "sdn_tab",
+        "name": "3. 755-kW-Speicherregelung",
+        "info": "Regelung arbeitet intern ausschließlich in Watt.",
+        "x": 1160,
+        "y": 300,
+        "wires": []
+    },
+    {
+        "id": "sdn_controller",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "Speicher-Leistungsfreigabe (alles W)",
+        "func": "const NETZ_LIMIT_W = 755000;\nconst MIN_SEND_INTERVAL_MS = 5000;\nconst HYSTERESE_W = 5000;\nconst WAIT_FOR_SETPOINT = true;\nconst SOLL_TOLERANZ_W = 10000;\nconst SAFETY_REDUCTION_ENABLED = true;\n\nfunction clamp(value, min, max) { return Math.min(Math.max(value, min), max); }\nfunction formatKW(valueW) { return (valueW / 1000).toFixed(1); }\n\nif (context.get(\"ladenFreigabe\") === undefined) context.set(\"ladenFreigabe\", false);\nif (context.get(\"entladenFreigabe\") === undefined) context.set(\"entladenFreigabe\", false);\n\nlet forceCalculation = false;\nswitch (msg.topic) {\n    case \"gridImportW\": {\n        const value = Number(msg.payload);\n        if (!Number.isFinite(value)) { node.warn(\"Ungültige Bezugsleistung: \" + msg.payload); return null; }\n        context.set(\"gridImportW\", value);\n        context.set(\"gridImportNew\", true);\n        break;\n    }\n    case \"batteryPowerW\": {\n        const value = Number(msg.payload);\n        if (!Number.isFinite(value)) { node.warn(\"Ungültige Speicher-Istleistung: \" + msg.payload); return null; }\n        context.set(\"batteryPowerW\", value);\n        context.set(\"batteryPowerNew\", true);\n        break;\n    }\n    case \"batteryNominalPowerW\": {\n        const value = Number(msg.payload);\n        if (!Number.isFinite(value) || value <= 0) { node.warn(\"Ungültige Speicher-Nennleistung: \" + msg.payload); return null; }\n        context.set(\"batteryNominalPowerW\", value);\n        forceCalculation = context.get(\"ladenFreigabe\") === true;\n        break;\n    }\n    case \"ladenFreigabe\": {\n        const allowed = msg.payload === true;\n        context.set(\"ladenFreigabe\", allowed);\n        context.set(\"lastChargeSetpointW\", undefined);\n        context.set(\"lastSendTime\", undefined);\n        if (!allowed) {\n            node.status({fill: \"grey\", shape: \"ring\", text: \"Laden AUS | 41050=0 / 41052=100\"});\n            return [null, null, {payload: 0, topic: \"41050\"}, {payload: 100, topic: \"41052\"}];\n        }\n        forceCalculation = true;\n        break;\n    }\n    case \"entladenFreigabe\": {\n        const allowed = msg.payload === true;\n        context.set(\"entladenFreigabe\", allowed);\n        return [\n            {payload: 0, topic: \"41046\"},\n            {payload: allowed ? 100 : 0, topic: \"41048\"},\n            null,\n            null\n        ];\n    }\n    default:\n        node.warn(\"Unbekanntes internes Topic: \" + msg.topic);\n        return null;\n}\n\nif (context.get(\"ladenFreigabe\") !== true) {\n    node.status({fill: \"grey\", shape: \"ring\", text: \"Laden AUS | 41050=0 / 41052=100\"});\n    return null;\n}\n\nconst bothNew = context.get(\"gridImportNew\") === true && context.get(\"batteryPowerNew\") === true;\nif (!bothNew && !forceCalculation) return null;\nif (bothNew) {\n    context.set(\"gridImportNew\", false);\n    context.set(\"batteryPowerNew\", false);\n}\n\nconst gridImportW = context.get(\"gridImportW\");\nconst batteryPowerW = context.get(\"batteryPowerW\");\nconst nominalPowerW = context.get(\"batteryNominalPowerW\");\nif (![gridImportW, batteryPowerW, nominalPowerW].every(Number.isFinite) || nominalPowerW <= 0) {\n    node.status({fill: \"yellow\", shape: \"ring\", text: \"Warte auf gültige Messwerte\"});\n    return null;\n}\n\nlet newSetpointW = clamp(batteryPowerW + NETZ_LIMIT_W - gridImportW, 0, nominalPowerW);\nconst lastSetpointW = context.get(\"lastChargeSetpointW\");\nconst hasLastSetpoint = Number.isFinite(lastSetpointW);\nconst safetyReduction = SAFETY_REDUCTION_ENABLED && hasLastSetpoint &&\n    gridImportW > NETZ_LIMIT_W && newSetpointW < lastSetpointW;\nconst now = Date.now();\nconst lastSendTime = context.get(\"lastSendTime\");\n\nif (MIN_SEND_INTERVAL_MS > 0 && Number.isFinite(lastSendTime) && now - lastSendTime < MIN_SEND_INTERVAL_MS) {\n    node.status({fill: \"blue\", shape: \"ring\", text: \"Sendegrenze | Netz \" + formatKW(gridImportW) + \" kW\"});\n    return null;\n}\nif (WAIT_FOR_SETPOINT && hasLastSetpoint && !safetyReduction &&\n    Math.abs(lastSetpointW - batteryPowerW) > SOLL_TOLERANZ_W) {\n    node.status({fill: \"yellow\", shape: \"ring\", text: \"Warte auf Speicher | Ist \" +\n        formatKW(batteryPowerW) + \" / Soll \" + formatKW(lastSetpointW) + \" kW\"});\n    return null;\n}\nif (hasLastSetpoint && HYSTERESE_W > 0 && !safetyReduction &&\n    Math.abs(newSetpointW - lastSetpointW) < HYSTERESE_W) {\n    node.status({fill: \"green\", shape: \"ring\", text: \"Hysterese | Netz \" +\n        formatKW(gridImportW) + \" kW | Soll \" + formatKW(lastSetpointW) + \" kW\"});\n    return null;\n}\nif (hasLastSetpoint && Math.abs(newSetpointW - lastSetpointW) < 1 && !safetyReduction) return null;\n\nlet chargePct = Math.floor(clamp(newSetpointW / nominalPowerW * 100, 0, 100) * 100) / 100;\ncontext.set(\"lastChargeSetpointW\", newSetpointW);\ncontext.set(\"lastSendTime\", now);\nnode.status({\n    fill: safetyReduction ? \"red\" : \"green\",\n    shape: \"dot\",\n    text: (safetyReduction ? \"Reduziere | \" : \"\") + \"Netz \" + formatKW(gridImportW) +\n        \" kW | Ist \" + formatKW(batteryPowerW) + \" | Soll \" + formatKW(newSetpointW) +\n        \" kW (\" + chargePct.toFixed(2) + \" %)\"\n});\n\nreturn [\n    {payload: 0, topic: \"41046\"},\n    {payload: context.get(\"entladenFreigabe\") === true ? 100 : 0, topic: \"41048\"},\n    {payload: chargePct, topic: \"41050\"},\n    {payload: chargePct, topic: \"41052\"}\n];",
+        "outputs": 4,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1190,
+        "y": 360,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ],
+            [
+                "sdn_write_encoder"
+            ],
+            [
+                "sdn_write_encoder"
+            ],
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_write_encoder",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "Whitelist + FC16 kodieren",
+        "func": "const address = Number(msg.topic ?? msg.address);\nconst value = Number(msg.payload);\nconst floatAddresses = new Set([41046, 41048, 41050, 41052]);\nconst intAddresses = new Set([40004, 40014]);\n\nif ((!floatAddresses.has(address) && !intAddresses.has(address)) || !Number.isFinite(value)) {\n    node.warn(\"Abgewiesener Modbus-Schreibzugriff: Adresse=\" + address + \", Wert=\" + msg.payload);\n    return null;\n}\nif (floatAddresses.has(address) && (value < 0 || value > 100)) {\n    node.warn(\"Prozentwert außerhalb 0..100 für Register \" + address + \": \" + value);\n    return null;\n}\nif (intAddresses.has(address) && (!Number.isInteger(value) || value < -2147483648 || value > 2147483647)) {\n    node.warn(\"Ungültiger Int32-Wert für Register \" + address + \": \" + value);\n    return null;\n}\n\nconst buffer = Buffer.alloc(4);\nif (floatAddresses.has(address)) buffer.writeFloatBE(value, 0);\nelse buffer.writeInt32BE(value, 0);\n\nmsg.writeValue = value;\nmsg.payload = {\n    value: [buffer.readUInt16BE(0), buffer.readUInt16BE(2)],\n    fc: 16,\n    unitid: 2,\n    address,\n    quantity: 2\n};\nreturn msg;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1480,
+        "y": 360,
+        "wires": [
+            [
+                "sdn_flex_write"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_flex_write",
+        "type": "modbus-flex-write",
+        "z": "sdn_tab",
+        "name": "SmartDog Flex-Write",
+        "showStatusActivities": false,
+        "showErrors": true,
+        "showWarnings": true,
+        "server": "94066e36157b6603",
+        "emptyMsgOnFail": true,
+        "keepMsgProperties": true,
+        "x": 1710,
+        "y": 360,
+        "wires": [
+            [
+                "sdn_write_debug",
+                "sdn_write_response"
+            ],
+            [
+                "sdn_write_error"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_write_debug",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "Modbus-Schreibvorgang",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": true,
+        "complete": "true",
+        "targetType": "full",
+        "statusVal": "writeValue",
+        "statusType": "msg",
+        "x": 1950,
+        "y": 300,
+        "wires": []
+    },
+    {
+        "id": "sdn_write_error",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "Modbus-Schreibfehler",
+        "active": false,
+        "tosidebar": true,
+        "console": false,
+        "tostatus": false,
+        "complete": "true",
+        "targetType": "full",
+        "statusVal": "",
+        "statusType": "auto",
+        "x": 1940,
+        "y": 440,
+        "wires": []
+    },
+    {
+        "id": "sdn_write_response",
+        "type": "modbus-response",
+        "z": "sdn_tab",
+        "name": "Modbus-Schreibantwort",
+        "registerShowMax": 20,
+        "x": 1950,
+        "y": 360,
+        "wires": []
+    },
+    {
+        "id": "sdn_comment_telemetry",
+        "type": "comment",
+        "z": "sdn_tab",
+        "name": "4. HA-Helper + native MQTT-Telemetrie",
+        "info": "State nicht retained, Discovery retained, expire_after 60 s.",
+        "x": 1170,
+        "y": 500,
+        "wires": []
+    },
+    {
+        "id": "sdn_helper_load",
+        "type": "api-call-service",
+        "z": "sdn_tab",
+        "name": "Set Load Power (W)",
+        "server": "3e1e1506.cfd1ba",
+        "version": 7,
+        "debugenabled": false,
+        "action": "input_number.set_value",
+        "floorId": [],
+        "areaId": [],
+        "deviceId": [],
+        "entityId": [
+            "input_number.node_red_load_power"
+        ],
+        "labelId": [],
+        "data": "{\"value\": $number(payload)}",
+        "dataType": "jsonata",
+        "mergeContext": "",
+        "mustacheAltTags": false,
+        "outputProperties": [],
+        "queue": "none",
+        "blockInputOverrides": true,
+        "domain": "input_number",
+        "service": "set_value",
+        "x": 1120,
+        "y": 540,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "sdn_helper_battery_power",
+        "type": "api-call-service",
+        "z": "sdn_tab",
+        "name": "Set Battery Power (W)",
+        "server": "3e1e1506.cfd1ba",
+        "version": 7,
+        "debugenabled": false,
+        "action": "input_number.set_value",
+        "floorId": [],
+        "areaId": [],
+        "deviceId": [],
+        "entityId": [
+            "input_number.node_red_battery_power"
+        ],
+        "labelId": [],
+        "data": "{\"value\": $number(payload)}",
+        "dataType": "jsonata",
+        "mergeContext": "",
+        "mustacheAltTags": false,
+        "outputProperties": [],
+        "queue": "none",
+        "blockInputOverrides": true,
+        "domain": "input_number",
+        "service": "set_value",
+        "x": 1120,
+        "y": 600,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "sdn_helper_battery_soc",
+        "type": "api-call-service",
+        "z": "sdn_tab",
+        "name": "Set Battery SOC (%)",
+        "server": "3e1e1506.cfd1ba",
+        "version": 7,
+        "debugenabled": false,
+        "action": "input_number.set_value",
+        "floorId": [],
+        "areaId": [],
+        "deviceId": [],
+        "entityId": [
+            "input_number.node_red_battery_soc"
+        ],
+        "labelId": [],
+        "data": "{\"value\": $number(payload)}",
+        "dataType": "jsonata",
+        "mergeContext": "",
+        "mustacheAltTags": false,
+        "outputProperties": [],
+        "queue": "none",
+        "blockInputOverrides": true,
+        "domain": "input_number",
+        "service": "set_value",
+        "x": 1120,
+        "y": 660,
+        "wires": [
+            []
+        ]
+    },
+    {
+        "id": "sdn_telemetry",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "MQTT-Telemetrie (10 s) + Discovery",
+        "func": "const definitions = {\n    gridImportW: {\n        state: \"esa_energy/grid_import/state\",\n        discovery: \"homeassistant/sensor/esa_energy/grid_import/config\",\n        name: \"Energy Grid Import\", objectId: \"energy_grid_import\", uniqueId: \"esa_energy_grid_import\",\n        unit: \"W\", deviceClass: \"power\"\n    },\n    gridExportW: {\n        state: \"esa_energy/grid_export/state\",\n        discovery: \"homeassistant/sensor/esa_energy/grid_export/config\",\n        name: \"Energy Grid Export\", objectId: \"energy_grid_export\", uniqueId: \"esa_energy_grid_export\",\n        unit: \"W\", deviceClass: \"power\"\n    },\n    generatedPowerW: {\n        state: \"esa_energy/generated_power/state\",\n        discovery: \"homeassistant/sensor/esa_energy/generated_power/config\",\n        name: \"Energy Generated Power\", objectId: \"energy_generated_power\", uniqueId: \"esa_energy_generated_power\",\n        unit: \"W\", deviceClass: \"power\"\n    },\n    loadPowerW: {\n        state: \"esa_energy/load_power/state\",\n        discovery: \"homeassistant/sensor/esa_energy/load_power/config\",\n        name: \"Energy Load Power\", objectId: \"energy_load_power\", uniqueId: \"esa_energy_load_power\",\n        unit: \"W\", deviceClass: \"power\"\n    },\n    batterySocPct: {\n        state: \"esa_energy/battery_soc/state\",\n        discovery: \"homeassistant/sensor/esa_energy/battery_soc/config\",\n        name: \"Energy Battery SOC\", objectId: \"energy_battery_soc\", uniqueId: \"esa_energy_battery_soc\",\n        unit: \"%\", deviceClass: \"battery\"\n    },\n    batteryPowerW: {\n        state: \"esa_energy/battery_power/state\",\n        discovery: \"homeassistant/sensor/esa_energy/battery_power/config\",\n        name: \"Energy Battery Power\", objectId: \"energy_battery_power\", uniqueId: \"esa_energy_battery_power\",\n        unit: \"W\", deviceClass: \"power\"\n    }\n};\n\nconst definition = definitions[msg.topic];\nconst value = Number(msg.payload);\nconst nonNegativePowerTopics = new Set([\"gridImportW\", \"gridExportW\", \"generatedPowerW\", \"loadPowerW\"]);\nif (!definition || !Number.isFinite(value) || (nonNegativePowerTopics.has(msg.topic) && value < 0) ||\n    (msg.topic === \"batterySocPct\" && (value < 0 || value > 100))) {\n    node.warn(\"Ungültiger Telemetriewert für \" + msg.topic + \": \" + msg.payload);\n    return null;\n}\n\nconst now = Date.now();\nconst stateKey = \"lastState_\" + msg.topic;\nconst discoveryKey = \"lastDiscovery_\" + msg.topic;\nlet state = null;\nlet discovery = null;\n\nif (now - (context.get(stateKey) || 0) >= 10000) {\n    context.set(stateKey, now);\n    state = {topic: definition.state, payload: String(Math.round(value)), qos: 0, retain: false};\n}\nif (now - (context.get(discoveryKey) || 0) >= 3600000) {\n    context.set(discoveryKey, now);\n    discovery = {\n        topic: definition.discovery,\n        qos: 0,\n        retain: true,\n        payload: JSON.stringify({\n            name: definition.name,\n            object_id: definition.objectId,\n            unique_id: definition.uniqueId,\n            state_topic: definition.state,\n            unit_of_measurement: definition.unit,\n            device_class: definition.deviceClass,\n            state_class: \"measurement\",\n            expire_after: 60,\n            device: {\n                identifiers: [\"esa_energy_management\"],\n                name: \"ESA Energy Management\",\n                manufacturer: \"ESA GmbH\"\n            }\n        })\n    };\n}\nreturn [state, discovery];",
+        "outputs": 2,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 1150,
+        "y": 740,
+        "wires": [
+            [
+                "sdn_mqtt_state"
+            ],
+            [
+                "sdn_mqtt_discovery"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_mqtt_state",
+        "type": "mqtt out",
+        "z": "sdn_tab",
+        "name": "MQTT Sensorzustände",
+        "topic": "",
+        "qos": "",
+        "retain": "",
+        "respTopic": "",
+        "contentType": "",
+        "userProps": "",
+        "correl": "",
+        "expiry": "",
+        "broker": "00969d63d3664c5d",
+        "x": 1480,
+        "y": 720,
+        "wires": []
+    },
+    {
+        "id": "sdn_mqtt_discovery",
+        "type": "mqtt out",
+        "z": "sdn_tab",
+        "name": "MQTT HA Discovery",
+        "topic": "",
+        "qos": "",
+        "retain": "",
+        "respTopic": "",
+        "contentType": "",
+        "userProps": "",
+        "expiry": "",
+        "broker": "00969d63d3664c5d",
+        "x": 1480,
+        "y": 780,
+        "wires": []
+    },
+    {
+        "id": "sdn_comment_manual",
+        "type": "comment",
+        "z": "sdn_tab",
+        "name": "TEST – manuelle Eingriffe mit Vorsicht",
+        "info": "Freigabe-Tests respektieren die EOS-Offline-Sperre. Direkte Registertests umgehen die Regelung bewusst.",
+        "x": 180,
+        "y": 860,
+        "wires": []
+    },
+    {
+        "id": "sdn_manual_charge_on",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "TEST Laden freigeben",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "eos_connect/control/eos_ac_charge_demand",
+        "payload": "1",
+        "payloadType": "num",
+        "x": 170,
+        "y": 920,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_charge_off",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "TEST Laden ausschalten",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "eos_connect/control/eos_ac_charge_demand",
+        "payload": "0",
+        "payloadType": "num",
+        "x": 170,
+        "y": 960,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_discharge_on",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "TEST Entladen freigeben",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "eos_connect/control/eos_discharge_allowed",
+        "payload": "true",
+        "payloadType": "bool",
+        "x": 170,
+        "y": 1000,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_discharge_off",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "TEST Entladen sperren",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "eos_connect/control/eos_discharge_allowed",
+        "payload": "false",
+        "payloadType": "bool",
+        "x": 170,
+        "y": 1040,
+        "wires": [
+            [
+                "sdn_mqtt_gate"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_charge5",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT Laden 5 %",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "charge5",
+        "payload": "",
+        "payloadType": "date",
+        "x": 560,
+        "y": 920,
+        "wires": [
+            [
+                "sdn_manual_pairs"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_discharge10",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT Entladen 10 %",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "discharge10",
+        "payload": "",
+        "payloadType": "date",
+        "x": 560,
+        "y": 960,
+        "wires": [
+            [
+                "sdn_manual_pairs"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_reset",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT Reset 0/100",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "reset",
+        "payload": "",
+        "payloadType": "date",
+        "x": 560,
+        "y": 1000,
+        "wires": [
+            [
+                "sdn_manual_pairs"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_pairs",
+        "type": "function",
+        "z": "sdn_tab",
+        "name": "Direkte Registerpaare",
+        "func": "const messages = {\n    charge5: [[41050, 5], [41052, 5]],\n    discharge10: [[41046, 10], [41048, 10]],\n    reset: [[41046, 0], [41048, 100], [41050, 0], [41052, 100]]\n};\nconst writes = messages[msg.topic];\nif (!writes) return null;\nfor (const [address, value] of writes) node.send({topic: String(address), payload: value});\nreturn null;",
+        "outputs": 1,
+        "timeout": 0,
+        "noerr": 0,
+        "initialize": "",
+        "finalize": "",
+        "libs": [],
+        "x": 810,
+        "y": 960,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_active0",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT 40014 = 0",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "40014",
+        "payload": "0",
+        "payloadType": "num",
+        "x": 1120,
+        "y": 920,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_active1",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT 40014 = 1",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "40014",
+        "payload": "1",
+        "payloadType": "num",
+        "x": 1120,
+        "y": 960,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_limit_minus1",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT 40004 = -1",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "40004",
+        "payload": "-1",
+        "payloadType": "num",
+        "x": 1120,
+        "y": 1000,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_limit0",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT 40004 = 0",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "40004",
+        "payload": "0",
+        "payloadType": "num",
+        "x": 1120,
+        "y": 1040,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "sdn_manual_limit5000",
+        "type": "inject",
+        "z": "sdn_tab",
+        "name": "DIREKT 40004 = 5000",
+        "props": [
+            {
+                "p": "payload"
+            },
+            {
+                "p": "topic",
+                "vt": "str"
+            }
+        ],
+        "repeat": "",
+        "crontab": "",
+        "once": false,
+        "onceDelay": 0.1,
+        "topic": "40004",
+        "payload": "5000",
+        "payloadType": "num",
+        "x": 1120,
+        "y": 1080,
+        "wires": [
+            [
+                "sdn_write_encoder"
+            ]
+        ]
+    },
+    {
+        "id": "ec2996e52efec169",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "gridImportW",
+        "active": true,
+        "tosidebar": false,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload",
+        "statusType": "auto",
+        "x": 1310,
+        "y": 40,
+        "wires": []
+    },
+    {
+        "id": "29f029518dad11b0",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "loadPowerW",
+        "active": true,
+        "tosidebar": false,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload",
+        "statusType": "auto",
+        "x": 1310,
+        "y": 100,
+        "wires": []
+    },
+    {
+        "id": "bc20481da974627d",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "batteryPowerW",
+        "active": true,
+        "tosidebar": false,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload",
+        "statusType": "auto",
+        "x": 1320,
+        "y": 160,
+        "wires": []
+    },
+    {
+        "id": "bb17ea81c8bc26ca",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "gridExportW",
+        "active": true,
+        "tosidebar": false,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload",
+        "statusType": "auto",
+        "x": 1510,
+        "y": 40,
+        "wires": []
+    },
+    {
+        "id": "6690b98140861571",
+        "type": "debug",
+        "z": "sdn_tab",
+        "name": "batterySocPct",
+        "active": true,
+        "tosidebar": false,
+        "console": false,
+        "tostatus": true,
+        "complete": "payload",
+        "targetType": "msg",
+        "statusVal": "payload",
+        "statusType": "auto",
+        "x": 1520,
+        "y": 160,
+        "wires": []
+    },
+    {
+        "id": "94066e36157b6603",
+        "type": "modbus-client",
+        "name": "ECO Data Kraftwerksregler",
+        "clienttype": "tcp",
+        "bufferCommands": true,
+        "stateLogEnabled": false,
+        "queueLogEnabled": false,
+        "failureLogEnabled": true,
+        "tcpHost": "192.168.6.80",
+        "tcpPort": "502",
+        "tcpType": "DEFAULT",
+        "serialPort": "/dev/ttyUSB",
+        "serialType": "RTU-BUFFERD",
+        "serialBaudrate": "9600",
+        "serialDatabits": "8",
+        "serialStopbits": "1",
+        "serialParity": "none",
+        "serialConnectionDelay": "100",
+        "serialAsciiResponseStartDelimiter": "0x3A",
+        "unit_id": 2,
+        "commandDelay": 1,
+        "clientTimeout": 1000,
+        "reconnectOnTimeout": true,
+        "reconnectTimeout": 2000,
+        "parallelUnitIdsAllowed": true,
+        "showErrors": true,
+        "showWarnings": true,
+        "showLogs": true
+    },
+    {
+        "id": "00969d63d3664c5d",
+        "type": "mqtt-broker",
+        "name": "Home Assistant MQTT Broker",
+        "broker": "homeassistant",
+        "port": 1883,
+        "clientid": "Node-RED",
+        "autoConnect": true,
+        "usetls": false,
+        "protocolVersion": 4,
+        "keepalive": 60,
+        "cleansession": true,
+        "autoUnsubscribe": true,
+        "birthTopic": "",
+        "birthQos": "0",
+        "birthRetain": "false",
+        "birthPayload": "",
+        "birthMsg": {},
+        "closeTopic": "",
+        "closeQos": "0",
+        "closeRetain": "false",
+        "closePayload": "",
+        "closeMsg": {},
+        "willTopic": "",
+        "willQos": "0",
+        "willRetain": "false",
+        "willPayload": "",
+        "willMsg": {},
+        "userProps": "",
+        "sessionExpiry": ""
+    },
+    {
+        "id": "3e1e1506.cfd1ba",
+        "type": "server",
+        "name": "Home Assistant",
+        "addon": true
+    },
+    {
+        "id": "c545e0adbdfbe25f",
+        "type": "global-config",
+        "env": [],
+        "modules": {
+            "node-red-contrib-modbus": "5.60.2",
+            "node-red-contrib-home-assistant-websocket": "0.80.3"
+        }
+    }
+]

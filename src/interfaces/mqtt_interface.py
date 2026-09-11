@@ -73,7 +73,7 @@ class MqttInterface:
             "status": {
                 "value": "offline",
                 "name": "Status",
-                "qos": 0,
+                "qos": 1,
                 "retain": True,
                 "unit": None,
                 "type": "sensor",
@@ -134,7 +134,7 @@ class MqttInterface:
             "control/eos_ac_charge_demand": {
                 "value": None,
                 "name": "EOS AC Charge Demand",
-                "qos": 0,
+                "qos": 1,
                 "retain": True,
                 "unit": "W",
                 "type": "sensor",
@@ -156,7 +156,7 @@ class MqttInterface:
             "control/eos_discharge_allowed": {
                 "value": None,
                 "name": "EOS Discharge Allowed",
-                "qos": 0,
+                "qos": 1,
                 "retain": True,
                 "unit": None,
                 "type": "binary_sensor",
@@ -509,6 +509,12 @@ class MqttInterface:
             logger.info(
                 "[MQTT] Connected to MQTT broker: %s:%d", self.broker, self.port
             )
+            # A broker restart can lose retained data when persistence is disabled.
+            # Republish every retained value on each (re)connect so late subscribers
+            # always receive the current in-memory state.  In particular, overwrite
+            # the retained LWT value before consumers act on control topics.
+            self.topics_publish["status"]["value"] = "online"
+            self.__republish_retained_topics()
             self.__subscribe_needed_topics()
             if self.ha_auto_discovery:
                 logger.info(
@@ -676,10 +682,46 @@ class MqttInterface:
 
     def shutdown(self):
         """
-        Stop the MQTT client loop.
+        Publish the graceful offline state and stop the MQTT client loop.
         """
+        if not self.enable_mqtt or not hasattr(self, "client"):
+            return
+
         logger.info("[MQTT] Stopping MQTT client loop.")
-        self.client.loop_stop()
+        try:
+            status = self.topics_publish["status"]
+            status["value"] = "offline"
+            publish_info = self.client.publish(
+                self.base_topic + "/status",
+                status["value"],
+                qos=status["qos"],
+                retain=status["retain"],
+            )
+            # The network loop is still running here, so wait briefly for the QoS 1
+            # acknowledgement before disconnecting cleanly (which suppresses LWT).
+            if hasattr(publish_info, "wait_for_publish"):
+                publish_info.wait_for_publish(timeout=2.0)
+            self.topics_publish_last["status"]["value"] = "offline"
+        except Exception as exc:
+            logger.warning("[MQTT] Could not publish graceful offline status: %s", exc)
+        finally:
+            try:
+                self.client.disconnect()
+            finally:
+                self.client.loop_stop()
+
+    def __republish_retained_topics(self):
+        """Republish every initialized retained topic after a broker connection."""
+        for topic, value in self.topics_publish.items():
+            if not value.get("retain") or value.get("value") is None:
+                continue
+            self.__publish(
+                self.base_topic + "/" + topic,
+                value["value"],
+                value["qos"],
+                True,
+            )
+            self.topics_publish_last[topic]["value"] = value["value"]
 
     def __publish_topics_on_change(self):
         """

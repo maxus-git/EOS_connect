@@ -1,18 +1,19 @@
 # EOS Connect ESA Compare
 
-This local Home Assistant app is the passive comparison instance for the ESA
-industrial installation. It listens on host port `18081`; the existing EOS Connect
-instance and the existing Node-RED control remain authoritative.
+This local Home Assistant app is the ESA comparison and MQTT control instance for the
+industrial installation. It listens on host port `18081`. Only one EOS Connect
+instance may publish under `eos_connect/#` during active control.
 
-Before starting the comparison, import
-`deployment/node-red-energy-load-power.json` into Node-RED and connect the successful
-output of the existing register-40026 function to the imported 10-second MQTT node.
-Keep the original helper connection in place.
+Import `deployment/node-red-smart-dog-neu.json` into the existing Node-RED instance.
+The imported **Smart Dog NEU** tab is disabled and deliberately references the
+existing **ECO Data Kraftwerksregler**, **Home Assistant MQTT Broker**, and **Home
+Assistant** configuration nodes. Do not enable it while the old SmartDog tab is still
+writing Modbus registers.
 
-Open the EOS Connect UI, enter a new Home Assistant long-lived access token, and
-import `deployment/esa-comparison-settings.json` in merge mode. Leave the inverter
-type at `default` and EOS MQTT disabled. These two settings prevent this instance
-from writing battery or grid setpoints.
+Open the EOS Connect UI, enter fresh Home Assistant and MQTT credentials, and import
+`deployment/esa-comparison-settings.json` in merge mode. Disable MQTT in the old EOS
+Connect instance first. Wait until ESA Compare has published fresh retained control
+values, then disable the old Node-RED tab and enable **Smart Dog NEU** in one deploy.
 
-The full measurement checks, forecast behavior, acceptance criteria, and rollback
-steps are documented in `docs/industrial-load-forecast.md` in this repository.
+The full measurement checks, safety behavior, commissioning procedure, and rollback
+steps are documented in `docs/industrial-load-forecast.md`.
