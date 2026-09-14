@@ -30,7 +30,7 @@ READ_LAYOUTS = {
     ],
     40038: [["batteryStatePct", 40038, "s32", 0, 1, "%"]],
     40050: [["gridReactivePowerVar", 40050, "s32", 0, 1, "VAr"]],
-    40082: [["chpPowerW", 40082, "s32", 0, 1, "W"]],
+    40082: [["bhkwPowerW", 40082, "s32", 0, 1, "W"]],
     41000: [
         ["batteryNominalPowerW", 41000, "f32", 0, 1000, "W"],
         ["batteryNominalCapacityKWh", 41002, "f32", 2, 1, "kWh"],
@@ -96,7 +96,7 @@ const decodedMessages = [];
 for (const [topic, register, type, offset, factor, unit] of fields) {
     let value = decode(type, offset);
     if (type !== "u64") {
-        value *= factor;
+        value = Number(value) * Number(factor);
         if (!Number.isFinite(value)) {
             node.warn("Ungültiger Wert aus Register " + register);
             return null;
@@ -405,6 +405,12 @@ TELEMETRY = r"""const definitions = {
         name: "Energy Generated Power", objectId: "energy_generated_power", uniqueId: "esa_energy_generated_power",
         unit: "W", deviceClass: "power"
     },
+    bhkwPowerW: {
+        state: "esa_energy/bhkw_power/state",
+        discovery: "homeassistant/sensor/esa_energy/bhkw_power/config",
+        name: "Energy BHKW Power", objectId: "energy_bhkw_power", uniqueId: "esa_energy_bhkw_power",
+        unit: "W", deviceClass: "power"
+    },
     loadPowerW: {
         state: "esa_energy/load_power/state",
         discovery: "homeassistant/sensor/esa_energy/load_power/config",
@@ -427,7 +433,7 @@ TELEMETRY = r"""const definitions = {
 
 const definition = definitions[msg.topic];
 const value = Number(msg.payload);
-const nonNegativePowerTopics = new Set(["gridImportW", "gridExportW", "generatedPowerW", "loadPowerW"]);
+const nonNegativePowerTopics = new Set(["gridImportW", "gridExportW", "generatedPowerW", "loadPowerW", "bhkwPowerW"]);
 if (!definition || !Number.isFinite(value) || (nonNegativePowerTopics.has(msg.topic) && value < 0) ||
     (msg.topic === "batterySocPct" && (value < 0 || value > 100))) {
     node.warn("Ungültiger Telemetriewert für " + msg.topic + ": " + msg.payload);
@@ -645,10 +651,11 @@ def build_flow():
                 {"t": "eq", "v": "batterySocPct", "vt": "str"},
                 {"t": "eq", "v": "gridExportW", "vt": "str"},
                 {"t": "eq", "v": "generatedPowerW", "vt": "str"},
+                {"t": "eq", "v": "bhkwPowerW", "vt": "str"},
             ],
             checkall="true",
             repair=False,
-            outputs=7,
+            outputs=8,
             wires=[
                 ["sdn_controller", "ec2996e52efec169", "sdn_telemetry"],
                 ["sdn_helper_load", "sdn_telemetry", "29f029518dad11b0"],
@@ -656,6 +663,7 @@ def build_flow():
                 ["sdn_controller", "sdn_helper_battery_power", "sdn_telemetry", "bc20481da974627d"],
                 ["sdn_helper_battery_soc", "sdn_telemetry", "6690b98140861571"],
                 ["bb17ea81c8bc26ca", "sdn_telemetry"],
+                ["sdn_telemetry"],
                 ["sdn_telemetry"],
             ],
         ),
@@ -802,7 +810,7 @@ def build_flow():
         },
         {"id": HOME_ASSISTANT, "type": "server", "name": "Home Assistant", "addon": True},
         {
-            "id": "bdd050b01c8a0301",
+            "id": "c545e0adbdfbe25f",
             "type": "global-config",
             "env": [],
             "modules": {

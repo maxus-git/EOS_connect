@@ -13,7 +13,7 @@ from scripts.generate_node_red_smart_dog_flow import (
 
 
 SETTINGS = OUTPUT.with_name("esa-comparison-settings.json")
-BACKUP = OUTPUT.with_name("2026-09-11#11-20_backup_flows.json")
+BACKUP = OUTPUT.with_name("2026-09-11#12-11_backup_flows.json")
 
 
 EXPECTED_SEQUENCES = [
@@ -182,6 +182,7 @@ def test_flow_keeps_helpers_but_uses_native_mqtt_outputs():
         "esa_energy/grid_import/state",
         "esa_energy/grid_export/state",
         "esa_energy/generated_power/state",
+        "esa_energy/bhkw_power/state",
         "esa_energy/load_power/state",
         "esa_energy/battery_soc/state",
         "esa_energy/battery_power/state",
@@ -191,6 +192,7 @@ def test_flow_keeps_helpers_but_uses_native_mqtt_outputs():
         "homeassistant/sensor/esa_energy/grid_import/config",
         "homeassistant/sensor/esa_energy/grid_export/config",
         "homeassistant/sensor/esa_energy/generated_power/config",
+        "homeassistant/sensor/esa_energy/bhkw_power/config",
     ):
         assert topic in telemetry
     for metadata in (
@@ -203,10 +205,24 @@ def test_flow_keeps_helpers_but_uses_native_mqtt_outputs():
         'name: "Energy Generated Power"',
         'objectId: "energy_generated_power"',
         'uniqueId: "esa_energy_generated_power"',
+        'name: "Energy BHKW Power"',
+        'objectId: "energy_bhkw_power"',
+        'uniqueId: "esa_energy_bhkw_power"',
     ):
         assert metadata in telemetry
+    bhkw_definition = telemetry.split("    bhkwPowerW: {", 1)[1].split("    },", 1)[0]
+    for metadata in (
+        'state: "esa_energy/bhkw_power/state"',
+        'discovery: "homeassistant/sensor/esa_energy/bhkw_power/config"',
+        'name: "Energy BHKW Power"',
+        'objectId: "energy_bhkw_power"',
+        'uniqueId: "esa_energy_bhkw_power"',
+        'unit: "W"',
+        'deviceClass: "power"',
+    ):
+        assert metadata in bhkw_definition
     assert (
-        'new Set(["gridImportW", "gridExportW", "generatedPowerW", "loadPowerW"])'
+        'new Set(["gridImportW", "gridExportW", "generatedPowerW", "loadPowerW", "bhkwPowerW"])'
         in telemetry
     )
     assert "nonNegativePowerTopics.has(msg.topic) && value < 0" in telemetry
@@ -215,12 +231,16 @@ def test_flow_keeps_helpers_but_uses_native_mqtt_outputs():
     assert "expire_after: 60" in telemetry
     assert "retain: false" in telemetry
     assert "retain: true" in telemetry
+    assert telemetry.count("qos: 0") == 2
+    assert 'state_class: "measurement"' in telemetry
 
     switch = next(node for node in nodes if node["id"] == "sdn_measurement_switch")
+    assert switch["outputs"] == len(switch["rules"]) == len(switch["wires"]) == 8
     routes = {rule["v"]: switch["wires"][index] for index, rule in enumerate(switch["rules"])}
     assert "sdn_telemetry" in routes["gridImportW"]
     assert "sdn_telemetry" in routes["gridExportW"]
     assert "sdn_telemetry" in routes["generatedPowerW"]
+    assert routes["bhkwPowerW"] == ["sdn_telemetry"]
 
 
 def test_decoder_layout_covers_all_22_values_and_converts_battery_kw_to_w():
@@ -252,6 +272,9 @@ def test_decoder_layout_covers_all_22_values_and_converts_battery_kw_to_w():
         "selfConsumptionW": -7,
     }
 
+    bhkw = _decode_like_flow(40082, _registers(struct.pack(">i", -12345)))
+    assert bhkw == {"bhkwPowerW": -12345}
+
     counters = _decode_like_flow(
         41023,
         _registers(struct.pack(">QQ", 9_007_199_254_740_993, 18_446_744_073_709_551_615)),
@@ -265,6 +288,21 @@ def test_decoder_layout_covers_all_22_values_and_converts_battery_kw_to_w():
     assert "const decodedMessages = []" in decoder
     assert "return null;" in decoder
     assert "for (const decoded of decodedMessages) node.send(decoded)" in decoder
+
+
+def test_bhkw_replaces_chp_topic_everywhere_and_uses_backup_global_config_id():
+    nodes = _nodes()
+    serialized_flow = json.dumps(nodes)
+    serialized_generator = (OUTPUT.parents[1] / "scripts" / "generate_node_red_smart_dog_flow.py").read_text(
+        encoding="utf-8"
+    )
+
+    assert "chpPowerW" not in serialized_flow
+    assert "chpPowerW" not in serialized_generator
+    assert "bhkwPowerW" in serialized_flow
+    assert {node["id"] for node in nodes if node["type"] == "global-config"} == {
+        "c545e0adbdfbe25f"
+    }
 
 
 def test_writer_is_whitelisted_and_encodes_float_and_int32_fc16():
