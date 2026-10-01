@@ -160,6 +160,8 @@ function showMainMenu(version, backend, granularity) {
     // Create dropdown menu
     const dropdown = document.createElement('div');
     dropdown.id = 'main-dropdown-menu';
+    // The size is in rem, not em: the menu is appended into a .top-box, whose own text is
+    // sized from the tile's width for the tiles' sake and is no basis for a menu.
     dropdown.style.cssText = `
         position: absolute;
         top: 45px;
@@ -171,43 +173,62 @@ function showMainMenu(version, backend, granularity) {
         z-index: 1000;
         min-width: 180px;
         padding: 8px 0;
-        // font-size: 0.9em;
-        font-size: ${isMobile() ? '1.1em' : '0.9em'};
+        font-size: ${isMobile() ? '0.8rem' : '0.85rem'};
     `;
 
     dropdown.innerHTML = `
-        <div onclick="showOverrideControlsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+        <div onclick="showOverrideControlsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <i class="fa-solid fa-sliders" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Override Controls</span>
         </div>
 
-        <div onclick="showBatteryOverviewMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+        <!-- Managed Loads and PV Auto-Scaling sit with Override Controls: all three are
+             what the optimizer is doing right now. They were below Alarms, which is
+             where diagnostics live. Managed Loads appears only once a load is
+             configured; PV Auto-Scaling always does. -->
+        ${(typeof controlsManager !== 'undefined' && controlsManager
+            && (controlsManager.managedLoads || []).length) ? `
+        <div onclick="showManagedLoadsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
+            onmouseout="this.style.backgroundColor='transparent'">
+            <i class="fa-solid fa-sliders" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
+            <span>Managed Loads</span>
+        </div>` : ''}
+
+        <div onclick="showPvAutoscalingMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
+            onmouseout="this.style.backgroundColor='transparent'">
+            <i class="fa-solid fa-arrows-up-down" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
+            <span>PV Auto-Scaling</span>
+        </div>
+
+        <div onclick="showBatteryOverviewMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <i class="fa-solid fa-battery-full" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Battery Overview</span>
         </div>
-        
+
         <hr style="border: none; border-top: 1px solid rgba(255, 255, 255, 0.1); margin: 5px 0;">
-        
-        <div onclick="showAlarmsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+
+        <div onclick="showAlarmsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <i class="fa-solid fa-triangle-exclamation" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Alarms</span>
         </div>
-        
-        <div onclick="showLogsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+
+        <div onclick="showLogsMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <i class="fa-solid fa-list-ul" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Logs</span>
         </div>
-        
-        <div onclick="showConfigurationMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+
+        <div onclick="showConfigurationMenu(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <i class="fa-solid fa-gear" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Configuration</span>
@@ -219,11 +240,11 @@ function showMainMenu(version, backend, granularity) {
             <i class="fa-solid fa-box-archive" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Backup &amp; Restore</span>
         </div>
-        
+
         <hr style="border: none; border-top: 1px solid rgba(255, 255, 255, 0.1); margin: 5px 0;">
 
-        <div onclick="window.open('https://ohand.github.io/EOS_connect/', '_blank'); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center; justify-content: space-between;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+        <div onclick="window.open('${docsUrl()}', '_blank'); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center; justify-content: space-between;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <div style="display: flex; align-items: center;">
                 <i class="fa-solid fa-book" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
@@ -232,8 +253,8 @@ function showMainMenu(version, backend, granularity) {
             <i class="fa-solid fa-external-link-alt" style="font-size: 0.7em; color: #888888;"></i>
         </div>
 
-        <div onclick="window.open('https://github.com/ohAnd/ha_addons/blob/master/eos_connect/CHANGELOG.md', '_blank'); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center; justify-content: space-between;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+        <div onclick="window.open('https://github.com/ohAnd/ha_addons/blob/master/eos_connect/CHANGELOG.md', '_blank'); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center; justify-content: space-between;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <div style="display: flex; align-items: center;">
                 <i class="fa-solid fa-file-text" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
@@ -241,8 +262,8 @@ function showMainMenu(version, backend, granularity) {
             </div>
             <i class="fa-solid fa-external-link-alt" style="font-size: 0.7em; color: #888888;"></i>
         </div>
-        <div onclick="sendBugReport(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+        <div onclick="sendBugReport(); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <div style="display: flex; align-items: center;">
                 <i class="fa-solid fa-bug" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
@@ -250,8 +271,8 @@ function showMainMenu(version, backend, granularity) {
             </div>
         </div>
 
-        <div id="info-menu-item" onclick="showInfoMenu('${version}', '${backend}', '${granularity}'); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;" 
-            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'" 
+        <div id="info-menu-item" onclick="showInfoMenu('${version}', '${backend}', '${granularity}'); closeDropdownMenu();" style="cursor: pointer; padding: 10px 15px; transition: background-color 0.2s; display: flex; align-items: center;"
+            onmouseover="this.style.backgroundColor='rgba(100, 100, 100, 0.5)'"
             onmouseout="this.style.backgroundColor='transparent'">
             <i class="fa-solid fa-info-circle" style="margin-right: 10px; color: #cccccc; width: 16px;"></i>
             <span>Info</span>
@@ -344,15 +365,15 @@ const MenuNotifications = {
             null: 0,
             undefined: 0
         };
-        
+
         const currentPriority = priorities[this.displayedColor] || 0;
         const requestedPriority = priorities[requestedColor] || 0;
-        
+
         // Only change if requested priority is higher or equal
         if (requestedPriority >= currentPriority) {
             return requestedColor;
         }
-        
+
         // Keep current color if it has higher priority
         return this.displayedColor;
     },
@@ -465,7 +486,7 @@ const MenuNotifications = {
             if (status === 'error') dotColor = '#dc3545';
             else if (status === 'warning') dotColor = '#ffc107';
             else if (status === 'update') dotColor = '#4a9eff';
-            
+
             if (dotColor) {
                 const dot = document.createElement('div');
                 dot.className = 'dropdown-notification-dot';
@@ -526,7 +547,7 @@ const MenuNotifications = {
             console.log('[MenuNotifications] Blue dot forcefully removed');
         }
     },
-    
+
     /**
      * Clear logging-related dots (red/orange only)
      * Won't touch blue (update) dots or config-restart orange dots
@@ -607,6 +628,22 @@ function showOverrideControlsMenu() {
 }
 
 /**
+ * Show PV auto-scaling menu using StatisticsManager
+ *
+ * The same overlay the Statistics tile's badges open. It is reachable from the menu too
+ * because those badges are only filled in after the first optimization cycle, which is
+ * exactly when a user wants to check whether autoscaling is collecting.
+ */
+function showPvAutoscalingMenu() {
+    if (typeof statisticsManager !== 'undefined' && statisticsManager) {
+        statisticsManager.showPvAutoscalingOverlay();
+    } else {
+        showFullScreenOverlay("PV Auto-Scaling", "<div style='text-align: center; color: #888; padding: 20px;'>Statistics system not initialized</div>");
+        setTimeout(() => closeFullScreenOverlay(), 2000);
+    }
+}
+
+/**
  * Show battery overview menu using BatteryManager
  */
 function showBatteryOverviewMenu() {
@@ -642,7 +679,7 @@ function showInfoMenu(version, backend, granularity) {
         backend = "EOS@akkudoktor";
     }
     granularity = granularity == "900" ? "15 min intervals" : "60 min intervals";
-    
+
     // Build combined version/update status section
     let versionSection = '';
     if (typeof updateBannerManager !== 'undefined') {
@@ -650,20 +687,20 @@ function showInfoMenu(version, backend, granularity) {
         const isUpdateCheckEnabled = updateStatus && updateStatus.enabled;
         const hasUpdate = isUpdateCheckEnabled && updateStatus.update_available;
         const isDismissed = hasUpdate && updateBannerManager.isDismissed();
-        
+
         // Color and icon logic
         const borderColor = hasUpdate ? '#4a9eff' : '#17a2b8';
         const iconColor = hasUpdate ? '#4a9eff' : '#17a2b8';
         const statusIcon = hasUpdate ? 'fa-arrow-circle-up' : 'fa-code-branch';
         const titleText = hasUpdate ? 'Version & Update Status' : 'Version Information';
-        
+
         versionSection = `
             <!-- Combined Version & Update Section -->
             <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 30px; margin-bottom: 25px; border-left: 4px solid ${borderColor};">
                 <div style="font-size: 1.2em; color: ${iconColor}; margin-bottom: 20px; font-weight: bold;">
                     <i class="fas ${statusIcon}" style="margin-right: 10px;"></i>${titleText}
                 </div>
-                
+
                 ${!isUpdateCheckEnabled ? `
                     <!-- Update Check Disabled (HA Add-on) -->
                     <div style="display: flex; flex-direction: column; align-items: center; gap: 15px;">
@@ -671,7 +708,7 @@ function showInfoMenu(version, backend, granularity) {
                         <div style="font-size: 1.4em; color: #fff; font-weight: bold; background-color: rgba(255,255,255,0.1); padding: 12px 20px; border-radius: 6px;">
                             ${version}
                         </div>
-                        
+
                         <div style="background-color: rgba(108, 117, 125, 0.15); border: 1px solid rgba(108, 117, 125, 0.4); border-radius: 6px; padding: 10px 16px; display: inline-flex; align-items: center; gap: 8px; margin-top: 10px;">
                             <i class="fas fa-info-circle" style="color: #6c757d;"></i>
                             <span style="color: #6c757d; font-weight: 600;">Update Check: Disabled (Home Assistant Add-on)</span>
@@ -688,37 +725,37 @@ function showInfoMenu(version, backend, granularity) {
                                 <div class="version-label-spacer"></div>
                                 <div class="version-label">Latest</div>
                             </div>
-                            
+
                             <!-- Version Boxes with Arrow -->
                             <div class="version-comparison-container">
                                 <div class="version-box">
                                     ${version}
                                 </div>
-                                
+
                                 <div class="version-arrow">
                                     <i class="fas fa-arrow-right version-arrow-horizontal"></i>
                                     <i class="fas fa-arrow-down version-arrow-vertical"></i>
                                 </div>
-                                
+
                                 <div class="version-box version-box-latest">
                                     ${updateStatus.latest_version}
                                 </div>
                             </div>
                         </div>
-                        
+
                         <!-- Status Badge -->
                         <div style="background-color: rgba(74, 158, 255, 0.15); border: 1px solid rgba(74, 158, 255, 0.4); border-radius: 6px; padding: 10px 16px; display: inline-flex; align-items: center; gap: 8px; margin-top: 10px;">
                             <i class="fas fa-arrow-circle-up" style="color: #4a9eff;"></i>
                             <span style="color: #4a9eff; font-weight: 600;">${isDismissed ? 'Update Available (Dismissed)' : 'Update Available'}</span>
                         </div>
-                        
+
                         ${isDismissed ? `
                             <div style="background-color: rgba(255, 193, 7, 0.1); border: 1px solid rgba(255, 193, 7, 0.3); border-radius: 6px; padding: 10px 16px; display: inline-flex; align-items: center; gap: 8px;">
                                 <i class="fas fa-info-circle" style="color: #ffc107;"></i>
                                 <span style="color: #ffc107; font-size: 0.9em;">Notification dismissed</span>
                             </div>
                         ` : ''}
-                        
+
                         <!-- Actions -->
                         <div style="display: flex; justify-content: center; gap: 12px; flex-wrap: wrap; margin-top: 15px;">
                             <a href="https://github.com/Ohand/EOS_connect/pkgs/container/eos_connect" target="_blank"
@@ -727,7 +764,7 @@ function showInfoMenu(version, backend, granularity) {
                                onmouseout="this.style.backgroundColor='#4a9eff'; this.style.transform='translateY(0)'">
                                 <i class="fas fa-external-link-alt"></i> View on GHCR
                             </a>
-                            
+
                             ${!isDismissed ? `
                                 <button id="dismiss-update-btn"
                                    style="padding: 10px 20px; background-color: rgba(255,255,255,0.1); color: white; border: 1px solid rgba(255,255,255,0.3); border-radius: 6px; cursor: pointer; font-size: 0.9em; display: inline-flex; align-items: center; gap: 6px; transition: all 0.2s ease;"
@@ -752,7 +789,7 @@ function showInfoMenu(version, backend, granularity) {
                         <div style="font-size: 1.4em; color: #fff; font-weight: bold; background-color: rgba(255,255,255,0.1); padding: 12px 20px; border-radius: 6px;">
                             ${version}
                         </div>
-                        
+
                         <div style="background-color: rgba(40, 167, 69, 0.15); border: 1px solid rgba(40, 167, 69, 0.4); border-radius: 6px; padding: 10px 16px; display: inline-flex; align-items: center; gap: 8px; margin-top: 10px;">
                             <i class="fas fa-check-circle" style="color: #28a745;"></i>
                             <span style="color: #28a745; font-weight: 600;">Up to Date</span>
@@ -775,7 +812,7 @@ function showInfoMenu(version, backend, granularity) {
             </div>
         `;
     }
-    
+
     const header = `
         <div style="display: flex; align-items: center; gap: 10px;">
             <i class="fas fa-info-circle" style="color: #17a2b8;"></i>
@@ -799,17 +836,17 @@ function showInfoMenu(version, backend, granularity) {
                     ${granularity}
                 </div>
             </div>
-            
+
             ${versionSection}
             <!-- Links Section -->
             <div style="background-color: rgba(0,0,0,0.3); border-radius: 8px; padding: 30px; border-left: 4px solid #28a745;">
                 <div style="font-size: 1.2em; color: #28a745; margin-bottom: 20px; font-weight: bold;">
                     <i class="fas fa-external-link-alt" style="margin-right: 10px;"></i>Project Resources
                 </div>
-                
+
                 <div style="display: flex; justify-content: center; gap: 30px; flex-wrap: wrap;">
                     <!-- GitHub Repository -->
-                    <a href="https://github.com/ohAnd/EOS_connect" target="_blank" 
+                    <a href="https://github.com/ohAnd/EOS_connect" target="_blank"
                        style="color: inherit; text-decoration: none; display: flex; flex-direction: column; align-items: center; padding: 20px; background-color: rgba(255,255,255,0.05); border-radius: 8px; transition: all 0.3s ease; min-width: 120px;"
                        onmouseover="this.style.backgroundColor='rgba(255,255,255,0.1)'; this.style.transform='translateY(-2px)'"
                        onmouseout="this.style.backgroundColor='rgba(255,255,255,0.05)'; this.style.transform='translateY(0)'">
@@ -817,9 +854,9 @@ function showInfoMenu(version, backend, granularity) {
                         <span style="font-size: 0.9em; font-weight: bold;">Repository</span>
                         <span style="font-size: 0.75em; color: #888; margin-top: 5px;">Source Code</span>
                     </a>
-                    
+
                     <!-- Changelog -->
-                    <a href="https://github.com/ohAnd/ha_addons/blob/master/eos_connect/CHANGELOG.md" target="_blank" 
+                    <a href="https://github.com/ohAnd/ha_addons/blob/master/eos_connect/CHANGELOG.md" target="_blank"
                        style="color: inherit; text-decoration: none; display: flex; flex-direction: column; align-items: center; padding: 20px; background-color: rgba(255,255,255,0.05); border-radius: 8px; transition: all 0.3s ease; min-width: 120px;"
                        onmouseover="this.style.backgroundColor='rgba(255,255,255,0.1)'; this.style.transform='translateY(-2px)'"
                        onmouseout="this.style.backgroundColor='rgba(255,255,255,0.05)'; this.style.transform='translateY(0)'">
@@ -827,9 +864,9 @@ function showInfoMenu(version, backend, granularity) {
                         <span style="font-size: 0.9em; font-weight: bold;">Changelog</span>
                         <span style="font-size: 0.75em; color: #888; margin-top: 5px;">Version History</span>
                     </a>
-                    
+
                     <!-- Bug Reports -->
-                    <a href="https://github.com/ohAnd/EOS_connect/issues" target="_blank" 
+                    <a href="https://github.com/ohAnd/EOS_connect/issues" target="_blank"
                        style="color: inherit; text-decoration: none; display: flex; flex-direction: column; align-items: center; padding: 20px; background-color: rgba(255,255,255,0.05); border-radius: 8px; transition: all 0.3s ease; min-width: 120px;"
                        onmouseover="this.style.backgroundColor='rgba(255,255,255,0.1)'; this.style.transform='translateY(-2px)'"
                        onmouseout="this.style.backgroundColor='rgba(255,255,255,0.05)'; this.style.transform='translateY(0)'">
@@ -839,7 +876,7 @@ function showInfoMenu(version, backend, granularity) {
                     </a>
                 </div>
             </div>
-            
+
             <!-- Footer -->
             <div style="margin-top: 25px; padding: 20px; color: #888; font-size: 0.8em;">
                 <i class="fas fa-heart" style="color: #dc3545; margin-right: 5px;"></i>
@@ -849,12 +886,12 @@ function showInfoMenu(version, backend, granularity) {
     `;
 
     showFullScreenOverlay(header, content);
-    
+
     // Set up dismiss/undismiss button event listeners if update section exists
     setTimeout(() => {
         const dismissBtn = document.getElementById('dismiss-update-btn');
         const undismissBtn = document.getElementById('undismiss-update-btn');
-        
+
         if (dismissBtn && typeof updateBannerManager !== 'undefined') {
             dismissBtn.addEventListener('click', () => {
                 console.log('[INFO-PAGE] Dismiss update button clicked');
@@ -872,7 +909,7 @@ function showInfoMenu(version, backend, granularity) {
                 }, 200);
             });
         }
-        
+
         if (undismissBtn && typeof updateBannerManager !== 'undefined') {
             undismissBtn.addEventListener('click', () => {
                 console.log('[INFO-PAGE] Undismiss update button clicked');

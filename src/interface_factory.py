@@ -21,7 +21,7 @@ logger = logging.getLogger("__main__")
 class InterfaceFactory:
     """
     Factory for creating and initializing interfaces with integrated startup validation.
-    
+
     Handles:
     - Interface instantiation
     - Error catching and registration with startup validator
@@ -32,7 +32,7 @@ class InterfaceFactory:
     def __init__(self, startup_validator):
         """
         Initialize the factory with a startup validator.
-        
+
         Args:
             startup_validator: StartupValidator instance to register errors with
         """
@@ -46,20 +46,23 @@ class InterfaceFactory:
         time_zone: tzinfo,
         request_timeout: int = 10,
         critical: bool = True,
+        extra_subtract_sensors=None,
     ):
         """
         Create LoadInterface with error handling.
-        
+
         Args:
             config: Load configuration dictionary
             time_frame_base: Base time frame in seconds
             time_zone: Timezone for timestamps
             request_timeout: Request timeout in seconds
             critical: Whether interface is critical (stops startup on failure)
-            
+            extra_subtract_sensors: Power sensors of managed loads, removed from the
+                household base load so their predicted consumption is not counted twice
+
         Returns:
             LoadInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -77,6 +80,49 @@ class InterfaceFactory:
                 time_frame_base,
                 time_zone,
                 request_timeout=request_timeout,
+                extra_subtract_sensors=extra_subtract_sensors,
+            ),
+        )
+
+    def create_managed_load_manager(
+        self,
+        entries,
+        time_frame_base: int,
+        time_zone: tzinfo,
+        sources=None,
+        store=None,
+        cycle_seconds: int = 300,
+        max_power_w: int = 0,
+        on_release_change=None,
+    ):
+        """
+        Create the managed load manager with error handling.
+
+        Never critical: a mistyped pool configuration must not stop the house being
+        optimized. On failure the caller substitutes a manager with no entries, which
+        is a no-op on the optimizer path.
+
+        Returns:
+            ManagedLoadManager instance, or None if creation failed
+        """
+        return self._create_interface(
+            component_name="managed_load_manager",
+            category="configuration",
+            critical=False,
+            title="Managed loads unavailable",
+            error_message="Failed to set up the configured managed loads",
+            config_link="#managed-loads",
+            creator_func=lambda: self._import_and_create(
+                "loads.manager",
+                "ManagedLoadManager",
+                entries,
+                time_frame_base,
+                time_zone,
+                sources=sources,
+                store=store,
+                cycle_seconds=cycle_seconds,
+                max_power_w=max_power_w,
+                on_release_change=on_release_change,
             ),
         )
 
@@ -91,7 +137,7 @@ class InterfaceFactory:
     ):
         """
         Create BatteryInterface with error handling.
-        
+
         Args:
             config: Battery configuration dictionary
             load_interface: LoadInterface instance (dependency)
@@ -99,10 +145,10 @@ class InterfaceFactory:
             base_control: BaseControl instance (dependency)
             request_timeout: Request timeout in seconds
             critical: Whether interface is critical
-            
+
         Returns:
             BatteryInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -135,17 +181,17 @@ class InterfaceFactory:
     ):
         """
         Create PriceInterface with error handling.
-        
+
         Args:
             config: Price configuration dictionary
             time_frame_base: Base time frame in seconds
             time_zone: Timezone for timestamps
             evcc_interface: Optional EvccInterface instance for EVCC price source
             critical: Whether interface is critical (non-critical by default)
-            
+
         Returns:
             PriceInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -177,17 +223,17 @@ class InterfaceFactory:
     ):
         """
         Create FeedInPriceInterface with error handling.
-        
+
         Args:
             config: Feed-in price configuration dictionary
             time_frame_base: Base time frame in seconds
             time_zone: Timezone for timestamps
             evcc_interface: Optional EVCC interface instance for feed-in price retrieval
             critical: Whether interface is critical (non-critical by default)
-            
+
         Returns:
             FeedInPriceInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -219,10 +265,11 @@ class InterfaceFactory:
         temperature_forecast_enabled: bool,
         time_zone_str: str,
         critical: bool = False,
+        site_location=None,
     ):
         """
         Create PvInterface with error handling.
-        
+
         Args:
             pv_forecast_source: PV forecast source configuration
             pv_forecast: List of PV forecast configurations
@@ -233,10 +280,12 @@ class InterfaceFactory:
                 forecast (see ``interfaces.pv_interface.wants_temperature_forecast``)
             time_zone_str: Timezone string
             critical: Whether interface is critical (non-critical by default)
-            
+            site_location: ``(lat, lon)`` for this installation, used for the
+                temperature forecast when no PV entry carries coordinates
+
         Returns:
             PvInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -263,6 +312,7 @@ class InterfaceFactory:
                 config_special,
                 temperature_forecast_enabled,
                 time_zone_str,
+                site_location=site_location,
             ),
         )
 
@@ -315,14 +365,14 @@ class InterfaceFactory:
     ):
         """
         Create MqttInterface with error handling.
-        
+
         Args:
             config: MQTT configuration dictionary
             critical: Whether interface is critical (non-critical by default)
-            
+
         Returns:
             MqttInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -350,15 +400,15 @@ class InterfaceFactory:
     ):
         """
         Create EvccInterface with error handling.
-        
+
         Args:
             evcc_url: EVCC URL
             ext_bat_mode: Extended battery mode flag
             critical: Whether interface is critical (non-critical by default)
-            
+
         Returns:
             EvccInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -387,14 +437,14 @@ class InterfaceFactory:
     ):
         """
         Create inverter interface using factory with error handling.
-        
+
         Args:
             config: Inverter configuration dictionary
             critical: Whether interface is critical (stops startup on failure)
-            
+
         Returns:
             Inverter interface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -423,16 +473,16 @@ class InterfaceFactory:
     ):
         """
         Create OptimizationInterface with error handling.
-        
+
         Args:
             config: Optimization configuration dictionary
             time_frame_base: Base time frame in seconds
             timezone: Timezone for timestamps
             critical: Whether interface is critical (stops startup on failure)
-            
+
         Returns:
             OptimizationInterface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
@@ -467,7 +517,7 @@ class InterfaceFactory:
     ):
         """
         Generic interface creation with error handling and validation.
-        
+
         Args:
             component_name: Name of the component for logging
             category: Error category (initialization, configuration, connectivity)
@@ -477,22 +527,20 @@ class InterfaceFactory:
             config_link: Link to configuration section
             creator_func: Function that creates the interface
             additional_message: Additional context for the error message
-            
+
         Returns:
             Interface instance or None if non-critical and failed
-            
+
         Raises:
             Exception if critical interface fails
         """
         try:
             interface = creator_func()
 
-            # For inverter interface, also initialize it if not None
+            # For inverter interface, skip initialization here (deferred to background)
+            # This prevents app hang when inverter is unreachable at startup
             if component_name == "inverter_interface" and interface is not None:
-                try:
-                    interface.initialize()
-                except Exception as e:
-                    raise Exception(f"Inverter initialization failed: {str(e)}")
+                interface._deferred_init_required = True  # pylint: disable=protected-access
 
             self.created_interfaces[component_name] = interface
             logger.info("[Factory] Successfully created %s", component_name)
@@ -501,7 +549,7 @@ class InterfaceFactory:
             )
             return interface
 
-        except Exception as e:
+        except Exception as e:  # pylint: disable=broad-except
             error_detail = str(e)
             full_message = f"{error_message}: {error_detail}{additional_message}"
 
@@ -533,6 +581,67 @@ class InterfaceFactory:
                 component_name,
             )
             return None
+
+    def initialize_inverter_deferred(self, inverter_interface, timeout_seconds: int = 30):
+        """
+        Initialize inverter interface in background with reduced timeout to prevent app hang.
+
+        This is called after the web server starts, so if it takes time or fails, the UI is
+        still responsive and the user can fix configuration without restarting the container.
+
+        Args:
+            inverter_interface: The inverter interface instance to initialize
+            timeout_seconds: Maximum time to wait for initialization (default 30 seconds)
+
+        Returns:
+            True if initialization succeeded, False otherwise
+        """
+        if inverter_interface is None or not hasattr(inverter_interface, '_deferred_init_required'):
+            return True
+
+        if not inverter_interface._deferred_init_required:
+            return True
+
+        try:
+            logger.info(
+                "[Factory] Starting deferred inverter initialization (timeout=%ds)",
+                timeout_seconds,
+            )
+
+            # Set startup mode flag to reduce timeouts and retries
+            inverter_interface._startup_mode = True
+            inverter_interface._startup_timeout = timeout_seconds
+
+            # Try to initialize with reduced timeouts
+            inverter_interface.initialize()
+
+            # Clear flags on success
+            inverter_interface._deferred_init_required = False
+            inverter_interface._startup_mode = False
+
+            logger.info("[Factory] Inverter initialization completed successfully")
+            return True
+
+        except Exception as e:
+            logger.error(
+                "[Factory] Inverter initialization failed (will use NullInverter): %s",
+                str(e),
+            )
+
+            # Register error for startup panel
+            self.validator.add_error(
+                category="connectivity",
+                component="inverter_interface",
+                severity="error",
+                title="Inverter initialization failed",
+                message=f"Could not initialize inverter: {str(e)}",
+                action_required=True,
+                config_link="#inverter",
+            )
+
+            inverter_interface._deferred_init_required = False
+            inverter_interface._startup_mode = False
+            return False
 
     def _report_degraded_configuration(self, interface, component_name, config_link):
         """
@@ -572,16 +681,16 @@ class InterfaceFactory:
     def _import_and_create(module_name: str, class_name: str, *args, **kwargs):
         """
         Dynamically import a module and class, then instantiate it.
-        
+
         Args:
             module_name: Module path (e.g., 'interfaces.load_interface')
             class_name: Class name to instantiate
             *args: Positional arguments for class constructor
             **kwargs: Keyword arguments for class constructor
-            
+
         Returns:
             Instance of the class
-            
+
         Raises:
             ImportError or any exception from class instantiation
         """

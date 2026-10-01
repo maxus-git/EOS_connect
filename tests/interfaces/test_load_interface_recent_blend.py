@@ -10,7 +10,7 @@ from src.interfaces.load_interface import LoadInterface
 NOW = datetime(2026, 9, 10, 12, 0, tzinfo=timezone.utc)
 
 
-def _interface(**overrides):
+def _interface(extra_subtract_sensors=None, **overrides):
     config = {
         "source": "homeassistant",
         "url": "http://homeassistant:8123",
@@ -24,7 +24,9 @@ def _interface(**overrides):
         "retry_backoff": 0,
     }
     config.update(overrides)
-    return LoadInterface(config, 900, "UTC")
+    return LoadInterface(
+        config, 900, "UTC", extra_subtract_sensors=extra_subtract_sensors
+    )
 
 
 @pytest.mark.parametrize(
@@ -108,6 +110,35 @@ def test_missing_short_history_uses_background_mean():
     assert metadata["background_average_w"] == 400000
     assert metadata["fallback_used"] is False
     assert profile[NOW.hour * 4] == 100000
+
+
+def test_recent_blend_subtracts_only_enabled_managed_load_history():
+    sensors = ["sensor.pool_power"]
+    interface = _interface(extra_subtract_sensors=lambda: sensors)
+
+    def history(sensor, start, _end):
+        power = 500000 if sensor == "sensor.energy_load_power" else 100000
+        return [{"state": power, "last_updated": start.isoformat()}]
+
+    with patch.object(interface, "fetch_historical_energy_data", side_effect=history) as fetch:
+        assert interface.get_load_profile(192, NOW)[NOW.hour * 4] == 100000
+        assert fetch.call_count == 2
+        sensors.clear()
+        assert interface.get_load_profile(192, NOW)[NOW.hour * 4] == 125000
+        assert fetch.call_count == 3
+
+
+def test_refresh_recent_blend_does_not_build_weekday_profile():
+    interface = _interface()
+    history = [{"state": 400000, "last_updated": (NOW - timedelta(hours=24)).isoformat()}]
+    with patch.object(interface, "fetch_historical_energy_data", return_value=history), patch.object(
+        interface,
+        "_LoadInterface__create_load_profile_weekdays",
+        side_effect=AssertionError("weekday builder must not run"),
+    ):
+        profile = interface.refresh_load_profile()
+
+    assert len(profile) == 192
 
 
 def test_no_valid_history_uses_visible_400_kw_fallback(caplog):
