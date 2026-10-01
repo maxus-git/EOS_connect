@@ -1,5 +1,5 @@
 name: EOS Connect ESA Compare
-version: "0.3.38-esa.2"
+version: "0.3.39-esa.1"
 slug: eos_connect_esa_compare
 description: ESA comparison build with industrial forecasting and MQTT SmartDog control
 url: https://github.com/maxus-git/EOS_connect
