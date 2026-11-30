@@ -1202,6 +1202,33 @@ def test_a_scheduled_load_is_not_also_in_the_household_forecast(make_manager, in
     assert manager.apply(base, 3600) == base
 
 
+def test_only_a_contingent_load_reports_itself_as_scheduled(make_manager, installation):
+    """
+    The subsystem flag says the optimizer *can* place loads; it says nothing about any
+    one of them. Reading it per install told the overlay a pushed profile was
+    "scheduled by the optimizer", which is issue #362's second half: it is not, and
+    saying so hid the only true thing - the profile is in the load forecast.
+    """
+    manager = make_manager([POOL, {"id": "heating", "type": TYPE_EXTERNAL_PROFILE}])
+    manager.external_scheduler = True
+    manager.push("heating", {"value_wh": 1500})
+    _run(manager, installation, water_c=20.0)
+
+    flags = {
+        load["id"]: load["scheduled_by_optimizer"] for load in manager.status()["loads"]
+    }
+    assert flags == {"pool": True, "heating": False}
+
+
+def test_nothing_is_scheduled_while_the_backend_cannot_place_it(
+    make_manager, installation
+):
+    manager = make_manager([POOL])
+    _run(manager, installation, water_c=20.0)
+
+    assert manager.status()["loads"][0]["scheduled_by_optimizer"] is False
+
+
 def test_the_load_is_offered_to_the_optimizer_instead(make_manager, installation):
     manager = make_manager([POOL])
     manager.external_scheduler = True
@@ -1345,6 +1372,134 @@ def test_a_silent_optimizer_hands_the_load_back_its_own_plan(make_manager, insta
     assert "no schedule from the optimizer" in caplog.text
 
 
+BUDGET = {"id": "budget", "type": "external_contingent", "rated_power_w": 2000}
+
+
+def _push_budget(manager, total_wh):
+    """An external load as a dishwasher drives it: energy owed, or nothing at all."""
+    manager.push("budget", {"total_wh": total_wh, "deadline_hours": 12})
+    manager.run_cycle()
+    return manager.instance("budget")
+
+
+def test_a_load_with_nothing_to_place_is_not_waiting_on_anyone(
+    make_manager, installation, caplog
+):
+    """
+    A load with no demand is never offered to the optimizer, so no schedule can come
+    back for it. That silence is the right answer, not a fault worth a warning every
+    cycle - on a live install an unloaded dishwasher logged one every five minutes.
+    """
+    manager = make_manager([BUDGET], cycle_seconds=60)
+    manager.external_scheduler = True
+    load = _push_budget(manager, 0)
+
+    assert not load.offers_demand()
+    assert manager.schedulable() == []
+    assert load.waiting_for_schedule_since is None
+
+    with caplog.at_level("WARNING"):
+        for _ in range(5):
+            manager.run_cycle()
+
+    assert "no schedule from the optimizer" not in caplog.text
+    assert load.last_release["released"] is False
+
+
+def test_a_load_whose_demand_ends_is_not_left_released(make_manager, installation, caplog):
+    """
+    The optimizer stops answering for a load the moment its demand reaches zero. Holding
+    the gate on its last answer kept the appliance released after its demand was gone -
+    here a pushed budget that expired - until the staleness fallback happened to fire.
+    """
+
+    clock = {"now": NOW}
+    manager = make_manager([BUDGET], cycle_seconds=60, clock=lambda: clock["now"])
+    manager.external_scheduler = True
+    manager.push("budget", {"total_wh": 1500, "deadline_hours": 12, "ttl_minutes": 10})
+    manager.run_cycle()
+    schedule = [0.0] * 48
+    schedule[manager._last_ctx.current_slot] = 1500.0   # pylint: disable=protected-access
+    manager.adopt_schedules({"budget": schedule})
+    load = manager.instance("budget")
+    assert load.last_release["released"] is True
+
+    # The push expires on its own; no new push, so no immediate re-plan either.
+    clock["now"] = NOW + timedelta(minutes=15)
+    with caplog.at_level("WARNING"):
+        manager.run_cycle()
+
+    assert not load.offers_demand()
+    assert load.last_release["released"] is False
+    assert "no schedule from the optimizer" not in caplog.text
+
+
+def test_returning_demand_waits_afresh_rather_than_from_an_old_schedule(
+    make_manager, installation, caplog
+):
+    """
+    Scheduled yesterday, idle overnight, demand again this morning: measuring from
+    yesterday's schedule declared the load stale on its very first cycle back.
+    """
+    manager = make_manager([BUDGET], cycle_seconds=60)
+    manager.external_scheduler = True
+    _push_budget(manager, 1500)
+    manager.adopt_schedules({"budget": [0.0] * 48})
+    load = manager.instance("budget")
+    load.last_schedule_at = load.last_schedule_at - timedelta(hours=12)   # yesterday
+
+    _push_budget(manager, 0)                                   # nothing to place
+    assert load.last_schedule_at is None
+
+    with caplog.at_level("WARNING"):
+        _push_budget(manager, 1500)                            # demand is back
+        manager.run_cycle()
+
+    assert "no schedule from the optimizer" not in caplog.text
+    assert load.waiting_for_schedule_since is not None
+    assert manager.schedulable(), "returning demand is offered to the optimizer again"
+
+
+def test_an_offered_load_still_warns_when_the_optimizer_is_silent(make_manager, installation, caplog):
+    """The silent-optimizer warning itself still fires for a load that *was* offered."""
+    manager = make_manager([BUDGET], cycle_seconds=60)
+    manager.external_scheduler = True
+    load = _push_budget(manager, 1500)
+    load.waiting_for_schedule_since -= timedelta(seconds=600)
+
+    with caplog.at_level("WARNING"):
+        manager.run_cycle()
+
+    assert "no schedule from the optimizer" in caplog.text
+
+
+def test_an_idle_load_stops_reporting_a_fallback(make_manager, installation):
+    """
+    A load that fell back and then ran out of demand is not falling back any more.
+
+    `fallback_active` is cleared by whoever ends the handover, and for a load with
+    nothing to place that is nobody: `schedulable` filters it out before it reaches
+    the line that clears the flag, and `adopt_schedules` only looks at loads with an
+    outstanding offer. The flag would stay up on the card and the API for good,
+    reading as "the optimizer is failing us" where the truth is "nothing to do".
+    """
+    manager = make_manager([BUDGET], cycle_seconds=60)
+    manager.external_scheduler = True
+    load = _push_budget(manager, 1500)
+
+    # Nothing answers, so this cycle hands the load back to its own plan.
+    load.waiting_for_schedule_since -= timedelta(seconds=600)
+    manager.run_cycle()
+    assert load.fallback_active
+    assert load.offered_at is None
+
+    _push_budget(manager, 0)
+
+    assert not load.offers_demand()
+    assert not load.fallback_active
+    assert load.offered_at is None
+
+
 def test_a_load_that_falls_back_rejoins_the_household_forecast(make_manager, installation):
     """Otherwise its energy is in neither place and the optimizer plans around nothing."""
     manager = make_manager([POOL], cycle_seconds=60)
@@ -1385,6 +1540,193 @@ def test_an_adopted_schedule_restarts_the_clock(make_manager, installation):
     load = manager.instance("pool")
     assert load.last_schedule_at is not None
     assert not load.schedule_is_stale(load.last_schedule_at, 120)
+
+
+def test_max_age_follows_the_optimizer_cadence_when_known(make_manager, installation):
+    """
+    A schedule is only "overdue" once the solver that produces them has actually
+    missed one. With the app's cadence known, the age is that cadence plus a little
+    grace - where the old cycle-based guess would have called a five-minute
+    optimizer overdue forever and fallen back on every cycle.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    manager.external_scheduler = True
+    _run(manager, installation, water_c=20.0)
+    # A run finishing at :35 waits for the :45 boundary - the aligned scheduler can
+    # hold a solver quiet for nearly twice its interval, so the age makes the same
+    # trip: twice the interval, plus grace. A schedule 597 s old - the longest wait a
+    # 300 s interval actually produces - must read fresh.
+    manager.adopt_schedules({"pool": [0.0] * 48})
+    age = manager._schedule_max_age()
+    assert age == 300 * 2 + 120
+    load = manager.instance("pool")
+    assert not load.schedule_is_stale(
+        manager._clock()[1] - timedelta(seconds=597), age
+    )
+    # And it does go stale once genuinely dead: the last schedule shifted past
+    # the doubled cadence plus grace.
+    load.last_schedule_at = load.last_schedule_at - timedelta(seconds=age + 1)
+    assert load.schedule_is_stale(manager._clock()[1], age)
+
+
+def test_max_age_makes_room_for_a_slow_solver(make_manager, installation):
+    """
+    #366: a 20-minute solve on a 15-minute interval. The schedule lands when a run
+    ends, so the gap between two of them is the wait *plus* the run - and with the
+    runtime left out, the age of 1920 s called every second gap overdue.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=900)
+    manager.external_scheduler = True
+    _run(manager, installation, water_c=20.0)
+    manager.adopt_schedules({"pool": [0.0] * 48})
+    manager.scheduler_runtime = 1200.0
+    age = manager._schedule_max_age()
+    assert age == 900 * 2 + 1200 + 120
+    load = manager.instance("pool")
+    # Two aligned slots apart, with the run finishing four minutes late.
+    load.last_schedule_at = manager._clock()[1] - timedelta(seconds=1800 + 240)
+    assert not load.schedule_is_stale(manager._clock()[1], age)
+
+
+def test_unknown_cadence_keeps_the_cycle_based_age(make_manager):
+    manager = make_manager([POOL], cycle_seconds=90)
+    manager.external_scheduler = True
+    assert manager._schedule_max_age() == 180
+
+    manager.scheduler_interval = 0
+    assert manager._schedule_max_age() == 180
+
+
+def _fallen_back(manager, installation):
+    """A manager whose single pool has been taken over by the fallback planner."""
+    manager.external_scheduler = True
+    _run(manager, installation, water_c=20.0)
+    manager.adopt_schedules({"pool": [0.0] * 48})
+    load = manager.instance("pool")
+    load.last_schedule_at = load.last_schedule_at - timedelta(seconds=3000)
+    manager.run_cycle()
+    assert load.fallback_active
+    return load
+
+
+def test_the_fallback_carries_the_energy_while_it_owns_the_load(
+    make_manager, installation
+):
+    """
+    The once-a-load-is-fallback race, as it showed live: the overdue fallback plan
+    went into the household forecast while the record stayed up for the solver, and
+    the optimizer placed the same energy again on top. One planner at a time - while
+    the fallback owns it, the forecast is where the energy is.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    _fallen_back(manager, installation)
+
+    base = [1000.0] * 48
+    assert manager.apply(base, 3600) != base, "the fallback plan carries the energy"
+
+
+def test_a_solver_asking_takes_the_load_back_from_the_fallback(
+    make_manager, installation
+):
+    """
+    The handover is a decision per run, never a latch. A solver asking for records is
+    a solver that is alive, so the load goes back to it - and its placement leaves the
+    household forecast in the same call, because the request is built afterwards and
+    would otherwise carry the energy the solver is about to place.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    load = _fallen_back(manager, installation)
+    base = [1000.0] * 48
+    assert manager.apply(base, 3600) != base
+
+    records = manager.schedulable()
+
+    assert [record["id"] for record in records] == ["pool"]
+    assert not load.fallback_active
+    assert load.offered_at is not None
+    assert manager.apply(base, 3600) == base, (
+        "the fallback placement must leave the forecast as the load is offered"
+    )
+
+
+def test_a_landed_schedule_settles_the_offer(make_manager, installation):
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    load = _fallen_back(manager, installation)
+    manager.schedulable()
+
+    manager.adopt_schedules({"pool": [875.0] * 4 + [0.0] * 44})
+
+    assert not load.fallback_active
+    assert load.offered_at is None
+    assert manager.schedulable()
+
+
+def test_an_unanswered_offer_puts_the_fallback_straight_back(
+    make_manager, installation
+):
+    """
+    A solver that runs but cannot place anything - infeasible, no CBC - would
+    otherwise leave the household forecast short of the load until the next poll
+    cycle: the offer emptied it and nothing filled it again.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    load = _fallen_back(manager, installation)
+    base = [1000.0] * 48
+    manager.schedulable()
+    assert manager.apply(base, 3600) == base
+
+    manager.adopt_schedules({})
+
+    assert load.fallback_active
+    assert load.offered_at is None
+    assert manager.apply(base, 3600) != base
+
+
+def test_a_fresh_schedule_survives_a_run_that_answered_nothing(
+    make_manager, installation
+):
+    """
+    Only silence hands a load to the fallback. One infeasible run between two healthy
+    ones says nothing about the schedule that landed a moment ago.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    manager.external_scheduler = True
+    _run(manager, installation, water_c=20.0)
+    manager.adopt_schedules({"pool": [0.0] * 48})
+    load = manager.instance("pool")
+    manager.schedulable()
+
+    manager.adopt_schedules({})
+
+    assert not load.fallback_active
+
+
+def test_a_fallback_loads_plan_leaves_the_forecast_when_a_schedule_lands(
+    make_manager, installation
+):
+    """
+    adopt_schedules() already republished the standby term because the schedule
+    displaced the fallback's slots; the *plan's* contribution follows the same rule
+    through the store_result that the next cycle runs - asserted here end to end.
+    """
+    manager = make_manager([POOL], cycle_seconds=60, scheduler_interval=300)
+    manager.external_scheduler = True
+    _run(manager, installation, water_c=20.0)
+    manager.adopt_schedules({"pool": [0.0] * 48})
+    load = manager.instance("pool")
+    load.last_schedule_at = load.last_schedule_at - timedelta(seconds=3000)
+    manager.run_cycle()
+
+    base = [1000.0] * 48
+    with_fallback = manager.apply(base, 3600)
+    assert with_fallback != base
+
+    manager.adopt_schedules({"pool": [0.0] * 48})
+    # Until the next cycle replaced the fallback contribution, it is *still* in the
+    # registry - adoption must not silently blank the forecast either.
+    assert manager.apply(base, 3600) != base
+    manager.run_cycle()
+    assert manager.apply(base, 3600) == base
 
 
 def test_the_release_survives_a_cycle_between_two_optimizer_runs(

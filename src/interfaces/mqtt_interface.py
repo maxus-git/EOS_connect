@@ -13,6 +13,7 @@ from typing import Optional
 from typing import Any, Dict
 from pathlib import Path
 import sys
+import threading
 import paho.mqtt.client as mqtt
 
 sys.path.append(str(Path(__file__).resolve().parent.parent))
@@ -45,6 +46,10 @@ class MqttInterface:
         self.enable_mqtt = config_mqtt.get("enabled", False)
         self.mqtt_config_enabled = self.enable_mqtt  # Store original config value
         self.mqtt_connection_failed = False  # Track connection failures
+        # Guards topics_publish / topics_publish_last. The paho network thread
+        # (__on_connect, __on_message) and every loop thread that calls
+        # update_publish_topics read and change them at the same time.
+        self._registry_lock = threading.Lock()
         if not self.enable_mqtt:
             logger.info("[MQTT] MQTT is disabled, skipping initialization.")
             return
@@ -184,6 +189,18 @@ class MqttInterface:
                 "unit": "hour",
                 "type": "sensor",
                 "device_class": None,
+                "icon": "mdi:clock-start",
+            },
+            "control/eos_homeappliance_start_time": {
+                "value": None,
+                "name": "EOS Home Appliance Start Time",
+                "qos": 0,
+                "retain": True,
+                "unit": None,
+                "type": "sensor",
+                # The companion to start_hour, which is 0-23 and therefore
+                # cannot say whether the slot is today or tomorrow.
+                "device_class": "timestamp",
                 "icon": "mdi:clock-start",
             },
             "control/override_remain_time": {
@@ -492,12 +509,29 @@ class MqttInterface:
         self.client.loop_start()
         logger.info("[MQTT] Successfully connected to MQTT broker.")
 
+    def __registry_items(self):
+        """
+        Copy of the topic registry, taken under the registry lock.
+
+        ``register_topics`` adds the managed-load topics on the main thread while
+        ``__on_connect`` may be walking the registry on the paho network thread.
+        Iterating the dict itself then raises ``RuntimeError: dictionary changed size
+        during iteration``, which ends the network thread for good. The entries are
+        copied too, so a value changed by another thread cannot change under the
+        caller. A topic added after the copy is subscribed and announced by
+        ``register_topics`` itself. The lock is released before anything is sent.
+        """
+        with self._registry_lock:
+            return [
+                (topic, dict(entry)) for topic, entry in self.topics_publish.items()
+            ]
+
     def __subscribe_needed_topics(self):
         """
         Subscribe to the necessary topics for the MQTT client.
         """
         if self.base_topic:
-            for topic, value in self.topics_publish.items():
+            for topic, value in self.__registry_items():
                 if "command_topic" in value and value["command_topic"]:
                     self.__subscribe(self.base_topic + "/" + value["command_topic"])
 
@@ -513,7 +547,9 @@ class MqttInterface:
             # Republish every retained value on each (re)connect so late subscribers
             # always receive the current in-memory state.  In particular, overwrite
             # the retained LWT value before consumers act on control topics.
-            self.topics_publish["status"]["value"] = "online"
+            with self._registry_lock:
+                if "status" in self.topics_publish:
+                    self.topics_publish["status"]["value"] = "online"
             self.__republish_retained_topics()
             self.__subscribe_needed_topics()
             if self.ha_auto_discovery:
@@ -586,12 +622,14 @@ class MqttInterface:
             )
             return
         if topic in self.topics_publish:
+            payload = msg.payload.decode()
             try:
-                self.topics_publish[topic]["set_value"] = msg.payload.decode()
+                with self._registry_lock:
+                    self.topics_publish[topic]["set_value"] = payload
                 logger.info(
                     "[MQTT] message received - set value for topic '%s': %s",
                     topic,
-                    self.topics_publish[topic]["set_value"],
+                    payload,
                 )
             except KeyError as e:
                 logger.error(
@@ -610,14 +648,12 @@ class MqttInterface:
                 "battery/soc_max": "soc_max",
             }
             if self.on_mqtt_command and topic in topic_command_map:
-                self.on_mqtt_command(
-                    {topic_command_map[topic]: self.topics_publish[topic]["set_value"]}
-                )
+                self.on_mqtt_command({topic_command_map[topic]: payload})
 
             handler = definition.get("on_command")
             if handler:
                 try:
-                    handler(self.topics_publish[topic]["set_value"])
+                    handler(payload)
                 except Exception:  # pylint: disable=broad-except
                     # A published message has nowhere to return an error to, and this
                     # runs on the paho network thread - an escaping exception there
@@ -701,14 +737,22 @@ class MqttInterface:
     def shutdown(self):
         """
         Publish the graceful offline state and stop the MQTT client loop.
+
+        Returns quietly when MQTT is disabled: ``__init__`` bails out before it
+        creates ``self.client`` in that case, so this used to raise
+        ``AttributeError`` and abort the rest of the application's teardown.
+        It stayed hidden because the only path that reached it was Ctrl-C —
+        ``docker stop`` killed the process outright until SIGTERM was handled.
         """
         if not self.enable_mqtt or not hasattr(self, "client"):
             return
 
         logger.info("[MQTT] Stopping MQTT client loop.")
         try:
-            status = self.topics_publish["status"]
-            status["value"] = "offline"
+            with self._registry_lock:
+                status = self.topics_publish["status"]
+                status["value"] = "offline"
+                status = dict(status)
             publish_info = self.client.publish(
                 self.base_topic + "/status",
                 status["value"],
@@ -719,7 +763,8 @@ class MqttInterface:
             # acknowledgement before disconnecting cleanly (which suppresses LWT).
             if hasattr(publish_info, "wait_for_publish"):
                 publish_info.wait_for_publish(timeout=2.0)
-            self.topics_publish_last["status"]["value"] = "offline"
+            with self._registry_lock:
+                self.topics_publish_last["status"]["value"] = "offline"
         except Exception as exc:
             logger.warning("[MQTT] Could not publish graceful offline status: %s", exc)
         finally:
@@ -729,8 +774,12 @@ class MqttInterface:
                 self.client.loop_stop()
 
     def __republish_retained_topics(self):
-        """Republish every initialized retained topic after a broker connection."""
-        for topic, value in self.topics_publish.items():
+        """Republish every initialized retained topic after a broker connection.
+
+        Runs on the paho network thread, so it walks a snapshot of the registry
+        (see ``__registry_items``) and records what it sent under the lock.
+        """
+        for topic, value in self.__registry_items():
             if not value.get("retain") or value.get("value") is None:
                 continue
             self.__publish(
@@ -739,11 +788,22 @@ class MqttInterface:
                 value["qos"],
                 True,
             )
-            self.topics_publish_last[topic]["value"] = value["value"]
+            with self._registry_lock:
+                if topic in self.topics_publish_last:
+                    self.topics_publish_last[topic]["value"] = value["value"]
 
     def __publish_topics_on_change(self):
         """
         Publish topics if they have changed since the last publish.
+
+        The caller holds the registry lock, so comparing, publishing and remembering
+        happen as one step. Two threads doing this at once could otherwise send an
+        older value last while ``topics_publish_last`` already holds the newer one,
+        which is then never sent. Publishing under the lock cannot deadlock against
+        the network thread: with ``loop_start`` running, ``client.publish`` only
+        queues the message (it may briefly take paho's callback mutex), and paho
+        >= 2.1 releases that mutex before it runs ``__on_connect`` or
+        ``__on_message``, the only callbacks that take the registry lock.
         """
         for topic, value in self.topics_publish.items():
             # Check if the topic is in the last published topics and if the value has changed
@@ -790,35 +850,33 @@ class MqttInterface:
             return {}
 
         added = {}
-        for topic, definition in (topics or {}).items():
-            if topic in self.topics_publish:
-                logger.warning(
-                    "[MQTT] topic '%s' is already registered - ignoring the duplicate",
-                    topic,
-                )
-                continue
-            entry = {
-                "value": None,
-                "qos": 0,
-                "retain": True,
-                "unit": None,
-                "type": "sensor",
-                "device_class": None,
-                "icon": None,
-                "name": topic,
-            }
-            entry.update(definition)
-            self.topics_publish[topic] = entry
-            self.topics_publish_last[topic] = entry.copy()
-            added[topic] = entry
-
+        with self._registry_lock:
+            for topic, definition in (topics or {}).items():
+                if topic in self.topics_publish:
+                    logger.warning(
+                        "[MQTT] topic '%s' is already registered"
+                        " - ignoring the duplicate",
+                        topic,
+                    )
+                    continue
+                entry = {
+                    "value": None,
+                    "qos": 0,
+                    "retain": True,
+                    "unit": None,
+                    "type": "sensor",
+                    "device_class": None,
+                    "icon": None,
+                    "name": topic,
+                }
+                entry.update(definition)
+                self.topics_publish[topic] = entry
+                self.topics_publish_last[topic] = entry.copy()
+                added[topic] = dict(entry)
         if not added:
             return added
 
         logger.info("[MQTT] registered %d additional topic(s)", len(added))
-        if not self.enable_mqtt:
-            return added
-
         for topic, entry in added.items():
             if entry.get("command_topic"):
                 self.__subscribe(self.base_topic + "/" + entry["command_topic"])
@@ -845,23 +903,26 @@ class MqttInterface:
                     self.port,
                 )
             return
-        for topic, value in topics.items():
-            if topic in self.topics_publish:
-                try:
-                    self.topics_publish[topic]["value"] = value["value"]
-                except KeyError as e:
-                    logger.error(
-                        "[MQTT] KeyError while updating publish topic => %s: %s",
-                        topic,
-                        e,
-                    )
-                except (TypeError, ValueError) as e:
-                    logger.error("[MQTT] Error while updating publish topics: %s", e)
-        self.__publish_topics_on_change()
+        with self._registry_lock:
+            for topic, value in topics.items():
+                if topic in self.topics_publish:
+                    try:
+                        self.topics_publish[topic]["value"] = value["value"]
+                    except KeyError as e:
+                        logger.error(
+                            "[MQTT] KeyError while updating publish topic => %s: %s",
+                            topic,
+                            e,
+                        )
+                    except (TypeError, ValueError) as e:
+                        logger.error(
+                            "[MQTT] Error while updating publish topics: %s", e
+                        )
+            self.__publish_topics_on_change()
 
     def __send_mqtt_discovery_messages(self) -> None:
         """Publish all offered mqtt discovery config messages"""
-        for topic, value in self.topics_publish.items():
+        for topic, value in self.__registry_items():
             self.__publish_discovery_for(topic, value)
 
     def __publish_discovery_for(self, topic, value) -> None:

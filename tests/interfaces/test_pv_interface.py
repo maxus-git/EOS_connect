@@ -558,6 +558,11 @@ def _run_one_update_loop_iteration(pv):
         return calls["n"] > 1
 
     pv._stop_event.is_set = is_set_once
+    # The loop asks the stop event twice per cycle: ``is_set()`` at the top, and
+    # ``wait()`` for the pause between cycles -- which is interruptible, where it used
+    # to be a plain ``time.sleep``. Both have to answer "stopped", or this waits out a
+    # real update interval.
+    pv._stop_event.wait = lambda timeout=None: True
     pv._PvInterface__update_pv_state_loop()
 
 
@@ -1686,6 +1691,133 @@ def test_evcc_forecast_unscaled_when_correction_disabled(monkeypatch):
 
     assert result == [40.0] * 48
 
+
+def _pin_module_clock(monkeypatch, fake_now):
+    """Pin datetime.now inside pv_interface to *fake_now* (tz-converted)."""
+
+    class _PinnedDatetime(real_datetime.datetime):
+        """Datetime subclass with now() pinned."""
+
+        @classmethod
+        def now(cls, tz=None):
+            """Return the pinned datetime, optionally converted to *tz*."""
+            return fake_now.astimezone(tz) if tz is not None else fake_now
+
+    monkeypatch.setattr("src.interfaces.pv_interface.datetime", _PinnedDatetime)
+
+
+def test_evcc_fall_back_day_lands_by_absolute_slot(monkeypatch):
+    """
+    2026-10-25 Europe/Berlin has 25 wall-clock hours. The EVCC placer used to
+    anchor at ``now.replace(hour=0, ...)``, which after the changeover keeps
+    now's +01:00 offset — the whole forecast shifted one slot. Entries must
+    land by absolute time: the two 02:00 wall-clock hours are slots 2 and 3.
+    """
+    berlin = pytz.timezone("Europe/Berlin")
+    midnight = berlin.localize(real_datetime.datetime(2026, 10, 25))
+    base = midnight.astimezone(real_datetime.timezone.utc)
+
+    def power(quarter):
+        hour = quarter // 4
+        if hour == 2:  # 02:00 CEST
+            return 80.0
+        if hour == 3:  # 02:00 CET, the repeated wall-clock hour
+            return 120.0
+        return 40.0
+
+    timeseries = [
+        [int((base + real_datetime.timedelta(minutes=15 * i)).timestamp()), power(i)]
+        for i in range(192)
+    ]
+
+    monkeypatch.setattr(
+        PvInterface,
+        "_retry_request",
+        staticmethod(lambda request_func, error_handler, **kwargs: (timeseries, 1.0)),
+    )
+    config_entry = {"name": "evcc_test", "lat": 50, "lon": 8, "power": 100}
+    pv = PvInterface(
+        {"source": "evcc", "use_real_data_correction": False},
+        [config_entry],
+        3600,
+        {"url": "http://dummy-evcc"},
+        timezone="Europe/Berlin",
+    )
+    _pin_module_clock(
+        monkeypatch, berlin.localize(real_datetime.datetime(2026, 10, 25, 15, 30))
+    )
+
+    result = pv._PvInterface__get_pv_forecast_evcc_api(config_entry, hours=48)
+
+    assert len(result) == 48
+    assert result[2] == 80.0
+    assert result[3] == 120.0
+    assert result[0] == 40.0
+    assert result[47] == 40.0
+
+
+def test_solcast_fall_back_day_lands_by_absolute_slot(monkeypatch):
+    """
+    The Solcast placer carried the same ``now.replace(hour=0, ...)`` anchor;
+    its 30-minute periods must land by absolute time on the 25-hour day too.
+    """
+    berlin = pytz.timezone("Europe/Berlin")
+    midnight = berlin.localize(real_datetime.datetime(2026, 10, 25))
+    base = midnight.astimezone(real_datetime.timezone.utc)
+
+    def estimate(half_hour):
+        hour = half_hour // 2
+        if hour == 2:  # 02:00 CEST
+            return 0.8
+        if hour == 3:  # 02:00 CET, the repeated wall-clock hour
+            return 1.2
+        return 0.4
+
+    forecasts = [
+        {
+            "pv_estimate": estimate(i),
+            "period_end": (
+                base + real_datetime.timedelta(minutes=30 * (i + 1))
+            ).isoformat(),
+            "period": "PT30M",
+        }
+        for i in range(96)
+    ]
+
+    config_entry = {
+        "name": "solcast_test",
+        "lat": 50,
+        "lon": 8,
+        "inverterEfficiency": 1.0,
+    }
+    config_source = {
+        "source": "solcast",
+        "api_key": "dummy_key",
+        "resource_id": "dummy_resource",
+    }
+    pv = PvInterface(
+        config_source, [config_entry], 3600, {}, timezone="Europe/Berlin"
+    )
+    pv._retry_request = lambda request_func, error_handler, **kwargs: {
+        "forecasts": forecasts
+    }
+    monkeypatch.setattr("requests.get", lambda *args, **kwargs: None)
+    _pin_module_clock(
+        monkeypatch, berlin.localize(real_datetime.datetime(2026, 10, 25, 15, 30))
+    )
+
+    forecast = pv._PvInterface__get_pv_forecast_solcast_api(
+        config_entry, tgt_duration=48
+    )
+
+    assert len(forecast) == 48
+    # 0.8 kW over two half-hours: 0.8 * 0.5 h * 1000 * 2 = 800 Wh, and so on.
+    assert forecast[2] == 800.0
+    assert forecast[3] == 1200.0
+    assert forecast[0] == 400.0
+    assert forecast[47] == 400.0
+
+
 # ---------------------------------------------------------------------------
 # Open-Meteo DST normalisation tests
 # ---------------------------------------------------------------------------
@@ -1704,6 +1836,9 @@ def test_evcc_forecast_unscaled_when_correction_disabled(monkeypatch):
 import asyncio  # noqa: E402 – used only by the openmeteo_lib tests
 import pytz  # noqa: E402
 from unittest.mock import AsyncMock, MagicMock, patch  # noqa: E402
+
+from src.interfaces import pv_interface as pv_interface_module  # noqa: E402
+from src.timeseries_grid import local_midnight  # noqa: E402
 
 
 def _openmeteo_api_entry():
@@ -1844,6 +1979,23 @@ class TestOpenMeteoApiDSTNormalisation:
         ), f"Fall-back: expected 48 elements after trimming, got {len(result)}"
 
 
+def _quarter_hour_energy(anchor, days=4, energy_wh=15.0, curve=None):
+    """
+    Build an ``Estimate.wh_period_15m`` around *anchor*, which must be the true
+    local midnight the code under test places its grid on.  Keyed at each
+    quarter's start, as the library keys it, from a day before *anchor* on.
+
+    *curve* takes the quarter's start and returns its energy in Wh; without one
+    every quarter carries *energy_wh*.
+    """
+    start = anchor - real_datetime.timedelta(days=1)
+    quarters = {}
+    for step in range(days * 96):
+        moment = start + real_datetime.timedelta(minutes=15 * step)
+        quarters[moment] = curve(moment) if curve else energy_wh
+    return quarters
+
+
 class TestOpenMeteoLibDSTNormalisation:
     """
     Tests for __get_pv_forecast_openmeteo_lib DST normalisation.
@@ -1885,10 +2037,15 @@ class TestOpenMeteoLibDSTNormalisation:
         """
         pv = PvInterface({}, [], time_frame_base, {}, timezone="Europe/Berlin")
 
-        # Build the estimate mock: timezone + power_production_at_time
+        # Build the estimate mock: timezone + the per-quarter energy series.
+        # A bare MagicMock will not do here: `wh_period_15m` would answer with a
+        # truthy mock whose .items() is unusable, and the call would end up in
+        # the error branch with the assertions below still passing.
         mock_estimate = MagicMock()
         mock_estimate.timezone = fake_now_berlin.tzinfo
-        mock_estimate.power_production_at_time.return_value = 60.0
+        mock_estimate.wh_period_15m = _quarter_hour_energy(
+            fake_now_berlin, days=4, energy_wh=15.0
+        )
 
         # The context manager yields a `forecast` object; calling
         # `await forecast.estimate()` returns the estimate above.
@@ -1952,6 +2109,145 @@ class TestOpenMeteoLibDSTNormalisation:
         assert (
             len(result) == 48
         ), f"Fall-back: expected 48 elements after trimming, got {len(result)}"
+
+
+class TestOpenMeteoLibQuarterHourResolution:
+    """
+    With 15-minute planning slots the Open-Meteo library forecast must keep its
+    15-minute shape.
+
+    The library works on Open-Meteo's ``minutely_15`` data and publishes each
+    quarter's energy in ``wh_period_15m``.  Integrating per hour and dividing by
+    four gave four identical slots per hour, which flattened the ramps at
+    sunrise and sunset.
+    """
+
+    _ENTRY = TestOpenMeteoLibDSTNormalisation._ENTRY
+
+    @staticmethod
+    def _run(frame_base, curve=None, power_at=None):
+        """
+        Run the lib fetch for *frame_base*.
+
+        *curve* takes a quarter's start and returns its energy in Wh, which is
+        what the library publishes.  *power_at* instead builds an estimate with
+        no ``wh_period_15m`` at all and answers in W, which is the fallback for
+        libraries before 0.1.30.
+        """
+        pv = PvInterface({}, [], frame_base, {}, timezone="Europe/Berlin")
+        anchor = local_midnight(pytz.timezone("Europe/Berlin"))
+
+        mock_estimate = MagicMock()
+        if power_at is None:
+            mock_estimate.wh_period_15m = _quarter_hour_energy(
+                anchor, days=4, curve=curve
+            )
+        else:
+            mock_estimate.wh_period_15m = {}
+            mock_estimate.power_production_at_time.side_effect = power_at
+
+        mock_forecast = MagicMock()
+        mock_forecast.estimate = AsyncMock(return_value=mock_estimate)
+
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_forecast
+        mock_cm.__aexit__.return_value = None
+
+        with patch(
+            "src.interfaces.pv_interface.OpenMeteoSolarForecast", return_value=mock_cm
+        ):
+            return pv._PvInterface__get_pv_forecast_openmeteo_lib(
+                TestOpenMeteoLibQuarterHourResolution._ENTRY
+            )
+
+    def test_quarter_hour_slots_follow_the_curve(self):
+        """Each 15-minute slot holds its own energy, not a quarter of the hour."""
+        result = self._run(900, curve=lambda at: at.minute * 1.0)
+
+        assert len(result) == 192
+        # The quarters of an hour carry 0, 15, 30 and 45 Wh.
+        assert result[0] == 0.0
+        assert result[1] == 15.0
+        assert result[2] == 30.0
+        assert result[3] == 45.0
+
+    def test_quarter_hour_slots_add_up_to_the_hour(self):
+        """Four quarter-hour slots carry the same energy as one hourly slot."""
+
+        def curve(at):
+            return 100 * at.hour + at.minute
+
+        quarter = self._run(900, curve=curve)
+        hourly = self._run(3600, curve=curve)
+
+        assert len(hourly) == 48
+        for hour in range(48):
+            assert sum(quarter[4 * hour : 4 * hour + 4]) == pytest.approx(
+                hourly[hour], abs=0.2
+            )
+
+    def test_hourly_slot_sums_the_whole_hour(self):
+        """Four quarters of 150 Wh are 600 Wh in the hour, not 590."""
+        result = self._run(3600, curve=lambda at: 150.0)
+
+        assert result[0] == 600.0
+
+    def test_energy_series_is_preferred_over_the_power_series(self):
+        """
+        ``estimate.watts`` must not be touched when the energy series is there.
+
+        It is the instantaneous power, taken at the end of each quarter - an
+        integral over it is both biased and a quarter of an hour early.
+        """
+        pv = PvInterface({}, [], 900, {}, timezone="Europe/Berlin")
+        anchor = local_midnight(pytz.timezone("Europe/Berlin"))
+
+        mock_estimate = MagicMock()
+        mock_estimate.wh_period_15m = _quarter_hour_energy(anchor, energy_wh=12.5)
+
+        mock_forecast = MagicMock()
+        mock_forecast.estimate = AsyncMock(return_value=mock_estimate)
+        mock_cm = AsyncMock()
+        mock_cm.__aenter__.return_value = mock_forecast
+        mock_cm.__aexit__.return_value = None
+
+        with patch(
+            "src.interfaces.pv_interface.OpenMeteoSolarForecast", return_value=mock_cm
+        ):
+            result = pv._PvInterface__get_pv_forecast_openmeteo_lib(self._ENTRY)
+
+        assert result == [12.5] * 192
+        mock_estimate.power_production_at_time.assert_not_called()
+
+    def test_falls_back_to_the_power_series_without_one(self):
+        """
+        A library before 0.1.30 has no ``wh_period_15m``: integrate its power.
+
+        The slots keep their own shape there too - this is the old path, kept
+        so that an image pinning an older library still plans something sane.
+        """
+        result = self._run(900, power_at=lambda at: at.minute * 10)
+
+        assert len(result) == 192
+        # Minutes 0-14: 10 W * (0+...+14) / 60 = 17.5 Wh; minutes 15-29: 55.0 Wh.
+        assert result[0] == 17.5
+        assert result[1] == 55.0
+
+    def test_the_fallback_is_announced_once(self):
+        """The warning belongs in the log once, not once a forecast cycle."""
+        pv = PvInterface({}, [], 900, {}, timezone="Europe/Berlin")
+        assert pv._warned_openmeteo_lib_power_series is False
+
+        anchor = local_midnight(pytz.timezone("Europe/Berlin"))
+        mock_estimate = MagicMock()
+        mock_estimate.power_production_at_time.return_value = 40.0
+
+        with patch.object(pv_interface_module.logger, "warning") as warned:
+            pv._PvInterface__openmeteo_lib_forecast_from_power(mock_estimate, anchor)
+            pv._PvInterface__openmeteo_lib_forecast_from_power(mock_estimate, anchor)
+
+        assert warned.call_count == 1
+        assert pv._warned_openmeteo_lib_power_series is True
 
 
 def test_get_current_pv_forecast_returns_a_copy():

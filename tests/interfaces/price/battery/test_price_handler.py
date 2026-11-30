@@ -219,7 +219,7 @@ def test_battery_discharging_not_attributed():
     load_power = 3500.0
 
     # Should return zeros for discharging
-    pv_to_bat, grid_to_bat = handler._calculate_power_split(
+    split = handler._calculate_power_split(
         battery_power, pv_power, grid_power, load_power
     )
 
@@ -241,13 +241,13 @@ def test_calculate_power_split_grid_normalization_inverted_grid():
     load_power = 100.0
     battery_power = 500.0
 
-    pv_to_bat, grid_to_bat = handler._calculate_power_split(
+    split = handler._calculate_power_split(
         battery_power, pv_power, grid_power, load_power
     )
 
     # Grid import 600W, load 100W → grid surplus 500W goes to battery
-    assert grid_to_bat == pytest.approx(500.0)
-    assert pv_to_bat == pytest.approx(0.0)
+    assert split.grid_to_battery == pytest.approx(500.0)
+    assert split.pv_to_battery == pytest.approx(0.0)
 
 
 def test_end_to_end_detection_and_attribution_inverted_grid():
@@ -522,7 +522,7 @@ def test_power_split_calculation():
     )
 
     # Test case: Grid import (positive), PV=0, Load=500W, Battery charging 3kW
-    pv_to_bat, grid_to_bat = handler._calculate_power_split(
+    split = handler._calculate_power_split(
         battery_power=3000.0,
         pv_power=0.0,
         grid_power=3500.0,  # Import from grid
@@ -530,8 +530,8 @@ def test_power_split_calculation():
     )
 
     # Expected: grid_for_load=500, grid_surplus=3000, all 3kW to battery from grid
-    assert grid_to_bat == 3000.0, "All battery charging should come from grid"
-    assert pv_to_bat == 0.0, "No PV charging"
+    assert split.grid_to_battery == 3000.0, "All battery charging should come from grid"
+    assert split.pv_to_battery == 0.0, "No PV charging"
 
 
 def test_power_split_with_pv_and_grid():
@@ -547,7 +547,7 @@ def test_power_split_with_pv_and_grid():
     )
 
     # PV=2kW, Grid=2kW, Load=500W, Battery=3kW
-    pv_to_bat, grid_to_bat = handler._calculate_power_split(
+    split = handler._calculate_power_split(
         battery_power=3000.0, pv_power=2000.0, grid_power=2000.0, load_power=500.0
     )
 
@@ -556,8 +556,8 @@ def test_power_split_with_pv_and_grid():
     # - PV surplus: 1500W → to battery
     # - Grid for load: 0W (already covered by PV)
     # - Grid surplus: 2000W → to battery (1500W remaining capacity)
-    assert pv_to_bat == 1500.0, "PV surplus should charge battery"
-    assert grid_to_bat == 1500.0, "Grid should cover remaining battery charge"
+    assert split.pv_to_battery == 1500.0, "PV surplus should charge battery"
+    assert split.grid_to_battery == 1500.0, "Grid should cover remaining battery charge"
 
 
 # =========================================================================
@@ -759,3 +759,84 @@ class TestBatteryPriceIncludeFeedin:
         assert result_off["total_cost"] == pytest.approx(
             result_on["total_cost"], rel=1e-6
         ), "Grid-only session cost must be the same regardless of the feedin toggle"
+
+
+class TestFailedAnalysisBacksOff:
+    """Issue #340: a failing analysis must not re-run on every pass.
+
+    ``last_price_calculation`` used to be stamped only when the analysis
+    produced a price. A failed one therefore left the previous stamp in place,
+    where it went stale and stayed stale: ``should_update_price`` answered yes
+    on every call from then on, and the full lookback ran on every turn of the
+    battery update loop — once every 30 seconds instead of once every 15
+    minutes, five sensors at a time. One site logged 1911 failed history
+    requests in about three hours that way.
+    """
+
+    @staticmethod
+    def _handler(battery_config, mock_load_interface):
+        """A handler whose interval has just elapsed.
+
+        The constructor stamps "now" when the feature is enabled, so a fresh
+        handler is inside its interval and would do nothing at all.
+        """
+        handler = BatteryPriceHandler(
+            config=battery_config, load_interface=mock_load_interface
+        )
+        handler.last_price_calculation -= timedelta(
+            seconds=battery_config["price_update_interval"] + 1
+        )
+        return handler
+
+    def test_a_failed_attempt_is_stamped(self, battery_config, mock_load_interface):
+        """Second call inside the interval does no work, even though the first failed."""
+        handler = self._handler(battery_config, mock_load_interface)
+        with patch.object(
+            handler, "calculate_battery_price_from_history", return_value=None
+        ) as calculate:
+            assert handler.update_price_if_needed(inventory_wh=1000) is False
+            assert handler.update_price_if_needed(inventory_wh=1000) is False
+
+        assert calculate.call_count == 1
+
+    def test_a_successful_attempt_still_backs_off(
+        self, battery_config, mock_load_interface
+    ):
+        """The interval is the interval — success never meant "run again either"."""
+        handler = self._handler(battery_config, mock_load_interface)
+        with patch.object(
+            handler, "calculate_battery_price_from_history", return_value=0.0002
+        ) as calculate:
+            assert handler.update_price_if_needed(inventory_wh=1000) is True
+            assert handler.update_price_if_needed(inventory_wh=1000) is False
+
+        assert calculate.call_count == 1
+        assert handler.price_euro_per_wh == 0.0002
+
+    def test_the_interval_still_releases_it(self, battery_config, mock_load_interface):
+        """Backing off is not giving up: the next window retries."""
+        handler = self._handler(battery_config, mock_load_interface)
+        with patch.object(
+            handler, "calculate_battery_price_from_history", return_value=None
+        ) as calculate:
+            handler.update_price_if_needed(inventory_wh=1000)
+            handler.last_price_calculation -= timedelta(
+                seconds=battery_config["price_update_interval"] + 1
+            )
+            handler.update_price_if_needed(inventory_wh=1000)
+
+        assert calculate.call_count == 2
+
+    def test_a_config_change_still_forces_a_recalculation(
+        self, battery_config, mock_load_interface
+    ):
+        """hot_reload clears the stamp to mean "now". That has to keep working."""
+        handler = self._handler(battery_config, mock_load_interface)
+        with patch.object(
+            handler, "calculate_battery_price_from_history", return_value=None
+        ) as calculate:
+            handler.update_price_if_needed(inventory_wh=1000)
+            handler.last_price_calculation = None
+            handler.update_price_if_needed(inventory_wh=1000)
+
+        assert calculate.call_count == 2

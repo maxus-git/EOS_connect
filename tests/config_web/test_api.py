@@ -3,6 +3,8 @@ Unit tests for the REST API Blueprint.
 """
 
 import json
+from unittest.mock import patch
+
 import pytest
 from flask import Flask
 from src.config_web.store import ConfigStore
@@ -76,6 +78,26 @@ class _FakeModule:
     def get_config(self):
         """Return current merged config."""
         return build_merged_config(self._config, self._store, self._schema)
+
+    def resolved_values(self):
+        """Values the merge derives rather than stores, as the real module does."""
+        resolved = {}
+        build_merged_config(
+            self._config, self._store, self._schema, resolved_out=resolved
+        )
+        return resolved
+
+    def resolve_pending(self, pending):
+        """What the merge would derive if *pending* were saved, as the real one does."""
+        resolved = {}
+        build_merged_config(
+            self._config,
+            self._store,
+            self._schema,
+            resolved_out=resolved,
+            pending=pending,
+        )
+        return resolved
 
     def rebuild_config(self):
         """No-op for tests."""
@@ -360,12 +382,25 @@ class TestConfigAPI:
             class MockResponse:
                 status_code = 200
                 def json(self):
+                    from datetime import datetime, timedelta, timezone
+
+                    midnight = datetime.now(timezone.utc).replace(
+                        hour=12, minute=0, second=0, microsecond=0
+                    )
                     return {
                         'state': 'available',
                         'attributes': {
                             'data': [
-                                {'start': '2024-01-01T00:00:00', 'end': '2024-01-01T01:00:00', 'value': 0.25},
-                                {'start': '2024-01-01T01:00:00', 'end': '2024-01-01T02:00:00', 'value': 0.30},
+                                {
+                                    'start': midnight.isoformat(),
+                                    'end': (midnight + timedelta(hours=1)).isoformat(),
+                                    'value': 0.25,
+                                },
+                                {
+                                    'start': (midnight + timedelta(hours=1)).isoformat(),
+                                    'end': (midnight + timedelta(hours=2)).isoformat(),
+                                    'value': 0.30,
+                                },
                             ]
                         }
                     }
@@ -1265,3 +1300,347 @@ class TestConnectingADataSourceWithoutSensors:
         )
 
         assert self._advisories(resp) == set()
+
+
+class TestManagedLoadsSeasonsValidation:
+    """Cross-field validation for managed loads seasons.
+    
+    Issue #322: Season fields should only be used with pool_heatpump type.
+    """
+
+    @staticmethod
+    def _add_managed_load(store, idx=0, name="test_load", load_type="pool_heatpump",
+                          season_start="04-15", season_end="09-30"):
+        """Helper to add a managed load entry to the store."""
+        batch = {
+            f"managed_loads.{idx}.id": f"load_{idx}",
+            f"managed_loads.{idx}.name": name,
+            f"managed_loads.{idx}.type": load_type,
+        }
+        if season_start is not None:
+            batch[f"managed_loads.{idx}.season_start"] = season_start
+        if season_end is not None:
+            batch[f"managed_loads.{idx}.season_end"] = season_end
+        store.set_batch(batch)
+
+    def test_pool_heatpump_with_seasons_is_allowed(self, client):
+        """Pool heatpump can have season values — this is the normal case."""
+        self._add_managed_load(client.store, idx=0, load_type="pool_heatpump",
+                               season_start="04-15", season_end="09-30")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.season_start": "05-01"}),
+            content_type="application/json",
+        )
+        
+        assert resp.get_json()["success"] is True
+        assert client.store.get("managed_loads.0.season_start") == "05-01"
+
+    def test_sauna_with_empty_seasons_is_allowed(self, client):
+        """Sauna without seasons is fine."""
+        self._add_managed_load(client.store, idx=0, load_type="sauna",
+                               season_start=None, season_end=None)
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "sauna"}),
+            content_type="application/json",
+        )
+        
+        assert resp.get_json()["success"] is True
+
+    def test_sauna_with_season_start_is_rejected(self, client):
+        """Sauna with season_start should be rejected (blocking dependency)."""
+        self._add_managed_load(client.store, idx=0, load_type="sauna",
+                               season_start="04-15", season_end="")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "sauna"}),
+            content_type="application/json",
+        )
+        
+        body = resp.get_json()
+        assert body["success"] is False
+        assert len(body.get("unmet_dependencies", [])) > 0
+        # Check that the error mentions the sauna type
+        assert any("sauna" in str(d) for d in body.get("unmet_dependencies", []))
+
+    def test_sauna_with_season_end_is_rejected(self, client):
+        """Sauna with season_end should be rejected."""
+        self._add_managed_load(client.store, idx=0, load_type="sauna",
+                               season_start="", season_end="09-30")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "sauna"}),
+            content_type="application/json",
+        )
+        
+        body = resp.get_json()
+        assert body["success"] is False
+        assert len(body.get("unmet_dependencies", [])) > 0
+
+    def test_hot_water_tank_with_seasons_is_rejected(self, client):
+        """Hot water tank with seasons should be rejected."""
+        self._add_managed_load(client.store, idx=0, load_type="hot_water_tank",
+                               season_start="04-15", season_end="09-30")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "hot_water_tank"}),
+            content_type="application/json",
+        )
+        
+        body = resp.get_json()
+        assert body["success"] is False
+
+    def test_buffer_tank_with_seasons_is_rejected(self, client):
+        """Buffer tank with seasons should be rejected."""
+        self._add_managed_load(client.store, idx=0, load_type="buffer_tank",
+                               season_start="04-15", season_end="09-30")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "buffer_tank"}),
+            content_type="application/json",
+        )
+        
+        body = resp.get_json()
+        assert body["success"] is False
+
+    def test_multiple_loads_validated_independently(self, client):
+        """Each load entry is validated independently."""
+        # Load 0: sauna with seasons (invalid)
+        self._add_managed_load(client.store, idx=0, load_type="sauna",
+                               season_start="04-15", season_end="09-30")
+        # Load 1: pool_heatpump with seasons (valid)
+        self._add_managed_load(client.store, idx=1, load_type="pool_heatpump",
+                               season_start="05-01", season_end="08-31")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "sauna"}),
+            content_type="application/json",
+        )
+        
+        # Should be rejected because load 0 has seasons with sauna type
+        body = resp.get_json()
+        assert body["success"] is False
+
+    def test_external_contingent_with_seasons_is_rejected(self, client):
+        """External contingent type doesn't support seasons."""
+        self._add_managed_load(client.store, idx=0, load_type="external_contingent",
+                               season_start="04-15", season_end="09-30")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "external_contingent"}),
+            content_type="application/json",
+        )
+        
+        body = resp.get_json()
+        assert body["success"] is False
+
+    def test_external_profile_with_seasons_is_rejected(self, client):
+        """External profile type doesn't support seasons."""
+        self._add_managed_load(client.store, idx=0, load_type="external_profile",
+                               season_start="04-15", season_end="09-30")
+        
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "external_profile"}),
+            content_type="application/json",
+        )
+        
+        body = resp.get_json()
+        assert body["success"] is False
+
+    def test_changing_from_pool_to_sauna_with_existing_seasons_is_rejected(self, client):
+        """Changing type from pool_heatpump to sauna while seasons exist should be rejected."""
+        self._add_managed_load(client.store, idx=0, load_type="pool_heatpump",
+                               season_start="04-15", season_end="09-30")
+        
+        # Try to change to sauna (seasons still in request/database)
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({"managed_loads.0.type": "sauna"}),
+            content_type="application/json",
+        )
+        
+        # Should be rejected
+        body = resp.get_json()
+        assert body["success"] is False
+
+    def test_changing_from_pool_to_sauna_and_clearing_seasons_is_allowed(self, client):
+        """Changing type from pool to sauna AND clearing seasons should succeed."""
+        self._add_managed_load(client.store, idx=0, load_type="pool_heatpump",
+                               season_start="04-15", season_end="09-30")
+        
+        # Change type AND clear seasons
+        resp = client.put(
+            "/api/config/",
+            data=json.dumps({
+                "managed_loads.0.type": "sauna",
+                "managed_loads.0.season_start": "",
+                "managed_loads.0.season_end": "",
+            }),
+            content_type="application/json",
+        )
+        
+        # Should succeed
+        body = resp.get_json()
+        assert body["success"] is True
+        assert client.store.get("managed_loads.0.type") == "sauna"
+        assert client.store.get("managed_loads.0.season_start") is None or \
+               client.store.get("managed_loads.0.season_start") == ""
+
+
+class TestResolvedValues:
+    """``GET /api/config/resolved`` — what the merge derives, not what it stores."""
+
+    def test_it_is_empty_without_an_evcc_data_source(self, client):
+        """Nothing is derived for Home Assistant or openHAB."""
+        res = client.get("/api/config/resolved")
+        assert res.status_code == 200
+        assert res.get_json() == {}
+
+    def test_an_evcc_setup_gets_its_entity_names(self, client):
+        """The names the settings page renders read-only come from here.
+
+        They are deliberately not in ``/export``: that is the store, and the
+        backup file is the same payload - a derived value restored from a backup
+        would stop being derived.
+        """
+        client.store.set_batch(
+            {
+                "data_source.type": "evcc",
+                "data_source.url": "http://evcc.local:7070",
+                # The sample config pins load.source, which the merger honours
+                # as an expert override; clear it so the section inherits.
+                "load.source": "default",
+                "load.load_sensor": "sensor.left_over_from_home_assistant",
+            }
+        )
+        with patch(
+            "src.interfaces.evcc_parameters.fetch_evcc_parameters", return_value=None
+        ):
+            resolved = client.get("/api/config/resolved").get_json()
+            exported = client.get("/api/config/export").get_json()
+
+        assert resolved["load.load_sensor"] == "group:home"
+        assert resolved["data_source.url"] == "http://evcc.local:7070"
+        # The store still holds what the user actually set.
+        assert exported["load.load_sensor"] == "sensor.left_over_from_home_assistant"
+
+
+class TestResolvingAConfigurationThatIsNotSavedYet:
+    """
+    The setup wizard holds every answer until one final save.
+
+    Ask ``GET /resolved`` during it and the store still describes the previous
+    installation: a field the wizard should present as "EVCC provides this"
+    looks unmanaged, and one it should keep asking for looks managed. Which of
+    the two it is cannot be decided in the frontend - EVCC reports a battery's
+    SoC limits through a capability not every integration implements, so it is
+    a fact about the site, readable only from the address just typed.
+    """
+
+    PENDING = {
+        "data_source.type": "evcc",
+        "data_source.url": "http://evcc.local:7070",
+    }
+
+    @pytest.fixture(name="wizard_client")
+    def wizard_client_fixture(self, tmp_path):
+        """A store still describing a Home Assistant installation."""
+        app = Flask(__name__)
+        app.config["TESTING"] = True
+        schema = ConfigSchema()
+        store = ConfigStore(str(tmp_path / "pending.db"))
+        store.open()
+        config = _sample_config()
+        migrate_yaml_to_store(config, store, schema)
+        store.set_batch(
+            {
+                "data_source.type": "homeassistant",
+                "data_source.url": "http://ha.local:8123",
+                # The sample pins these per section, which outranks the data
+                # source; a fresh install leaves them to it.
+                "load.source": "",
+                "load.url": "",
+                "battery.source": "",
+                "battery.url": "",
+            }
+        )
+        init_api(store, schema, _FakeModule(config, store, schema))
+        app.register_blueprint(config_bp)
+        with app.test_client() as client:
+            client.store = store
+            yield client
+        store.close()
+
+    def _post(self, client, body, evcc_reports):
+        with patch(
+            "src.interfaces.evcc_parameters.fetch_evcc_parameters",
+            return_value=evcc_reports,
+        ):
+            return client.post("/api/config/resolved", json=body)
+
+    def test_the_saved_configuration_still_derives_nothing(self, wizard_client):
+        """The store says Home Assistant, and that is what GET answers for."""
+        assert wizard_client.get("/api/config/resolved").get_json() == {}
+
+    def test_the_pending_one_derives_what_evcc_names(self, wizard_client):
+        resp = self._post(wizard_client, self.PENDING, {"capacity_wh": 22000})
+
+        assert resp.status_code == 200
+        resolved = resp.get_json()
+        assert resolved["load.load_sensor"] == "group:home"
+        assert resolved["battery.soc_sensor"] == "battery.soc"
+        assert resolved["battery.capacity_wh"] == 22000
+
+    def test_soc_limits_appear_only_where_evcc_reports_them(self, wizard_client):
+        """
+        The distinction the wizard cannot make for itself. A battery whose
+        integration implements no SoC limiter leaves these as questions.
+        """
+        without = self._post(
+            wizard_client, self.PENDING, {"capacity_wh": 22000}
+        ).get_json()
+        assert "battery.min_soc_percentage" not in without
+        assert "battery.max_soc_percentage" not in without
+
+        with_limits = self._post(
+            wizard_client,
+            self.PENDING,
+            {"capacity_wh": 22000, "min_soc_percentage": 7, "max_soc_percentage": 95},
+        ).get_json()
+        assert with_limits["battery.min_soc_percentage"] == 7
+        assert with_limits["battery.max_soc_percentage"] == 95
+
+    def test_nothing_is_written(self, wizard_client):
+        """
+        It answers for a configuration, it does not adopt one. The wizard asks
+        this on every step it reaches, including ones the user then walks back.
+        """
+        before = dict(wizard_client.store.get_all())
+
+        self._post(wizard_client, self.PENDING, {"capacity_wh": 22000})
+
+        assert wizard_client.store.get_all() == before
+
+    def test_keys_the_schema_does_not_know_are_dropped(self, wizard_client):
+        """A frontend may carry its own state alongside the answers."""
+        resp = self._post(
+            wizard_client,
+            {**self.PENDING, "wizardUiState": {"step": 4}},
+            {"capacity_wh": 22000},
+        )
+
+        assert resp.status_code == 200
+        assert resp.get_json()["load.load_sensor"] == "group:home"
+
+    def test_an_empty_body_is_the_saved_answer(self, wizard_client):
+        assert wizard_client.post("/api/config/resolved", json={}).get_json() == {}

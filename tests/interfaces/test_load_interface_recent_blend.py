@@ -166,7 +166,7 @@ def test_no_valid_history_uses_visible_400_kw_fallback(caplog):
 def test_high_values_are_not_cut_off_in_historic_mode():
     interface = _interface(forecast_mode="historic_weekday")
 
-    def history(_entity, start, end):
+    def history(_entity, start, end, _conn=None):
         return [
             {"state": 700000, "last_updated": start.isoformat()},
             {"state": 700000, "last_updated": end.isoformat()},

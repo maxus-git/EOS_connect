@@ -18,11 +18,17 @@ import logging
 import threading
 from collections import deque
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timedelta
+
+try:  # running from src/ — src/ is on sys.path
+    from timeseries_grid import local_midnight
+except ImportError:  # imported as src.loads (tests)
+    from ..timeseries_grid import local_midnight
 
 from .ambient_bias import IMPLAUSIBLE_GAP_K, MAX_OFFSET_K, AmbientBias
 from .contribution import (
-    SOURCE_API, SOURCE_PULL, LoadContributionRegistry, ttl_from_minutes,
+    KIND_PROFILE, SOURCE_API, SOURCE_INTERNAL, SOURCE_PULL,
+    LoadContribution, LoadContributionRegistry, ttl_from_minutes,
 )
 from .injection import InjectionError, parse_push, profile_from_entries
 from .instance import ManagedLoad
@@ -36,6 +42,13 @@ logger = logging.getLogger("__main__")
 # Horizon the optimizer plans over, in hours. Mirrors EOS_TGT_DURATION in eos_connect.py;
 # passed in rather than imported so this package stays standalone.
 DEFAULT_HORIZON_HOURS = 48
+
+# Extra seconds a solver's answer is trusted past its cadence before the fallback takes
+# over. Sits on top of the quiet stretch, which the quarter-aligned scheduler can
+# stretch to nearly twice the configured interval (see
+# OptimizationInterface.calculate_next_run_time), so a couple of late runs do not flap
+# between planners - but small enough that a dead solver keeps no load latched for long.
+SCHEDULER_GRACE_SECONDS = 120
 
 
 def _noop(*_args, **_kwargs):
@@ -91,6 +104,17 @@ MEDIUM_HISTORY_MAX = 2000
 # mind and this module falling back on its own plan look identical from the appliance.
 ORIGIN_OPTIMIZER = "optimizer"
 ORIGIN_SELF = "self"
+
+# Registry suffix of a load's standby contribution. Its appliance's planned energy is
+# keyed by the plain id; the permanent draw of its own systems is a *household* term,
+# kept out of the key the planner and the solver know so nothing downstream mistakes
+# it for placeable demand. `ManagedLoadManager.STANDBY_SUFFIX` in the lookup paths.
+STANDBY_SUFFIX = "::standby"
+
+
+def standby_contribution_id(load_id):
+    """The registry key a load's standby contribution is published under."""
+    return f"{load_id}{STANDBY_SUFFIX}"
 
 # A regional forecast and a garden thermometer disagree, and each is right about
 # something the other cannot know: the forecast has the shape - that tonight drops to
@@ -154,6 +178,14 @@ def _padded(mask, length):
     return values + [True] * (length - len(values))
 
 
+def _padded_efficiency(values, length):
+    """An efficiency series at the horizon length, or None for a load without one."""
+    if not values:
+        return None
+    series = [float(value) for value in values][:length]
+    return series + [1.0] * (length - len(series))
+
+
 @dataclass
 class ManagerStats:
     """Counters shown on the status endpoint, for answering "is this thing running"."""
@@ -171,7 +203,7 @@ class ManagedLoadManager:
 
     def __init__(self, entries, time_frame_base, time_zone, sources=None, store=None,
                  cycle_seconds=300, max_power_w=0, horizon_hours=DEFAULT_HORIZON_HOURS,
-                 on_release_change=None, clock=None):
+                 on_release_change=None, clock=None, scheduler_interval=None):
         self.time_frame_base = int(time_frame_base or 3600)
         self.time_zone = time_zone
         self.sources = sources or ManagedLoadSources()
@@ -180,6 +212,14 @@ class ManagedLoadManager:
         self.max_power_w = max(0.0, float(max_power_w or 0.0))
         self.horizon_hours = int(horizon_hours or DEFAULT_HORIZON_HOURS)
         self.on_release_change = on_release_change
+        # The optimizer's cadence, in seconds. The stale-schedule decision has to be
+        # measured *against* how often a schedule is actually expected - see
+        # _schedule_max_age - and the manager cannot know it without being told.
+        self.scheduler_interval = scheduler_interval
+        # The optimizer's average run time, in seconds, refreshed after every run. A
+        # schedule arrives at the *end* of a run, so a slow solver widens the gap
+        # between schedules by its own duration.
+        self.scheduler_runtime = None
         # Injectable so tests can pin "now". Every planning decision depends on which
         # slot the current moment falls in, so a suite that reads the wall clock passes
         # in the morning and fails after lunch.
@@ -299,7 +339,7 @@ class ManagedLoadManager:
 
     # -- the optimizer-facing call ---------------------------------------------------------
 
-    def apply(self, gesamtlast, time_frame_base=None):
+    def apply(self, gesamtlast, time_frame_base=None, per_load=False):
         """
         Add every active contribution to a household load profile.
 
@@ -311,23 +351,30 @@ class ManagedLoadManager:
         The input list is never modified - both series here are backed by a cache on the
         interface that produced them, and mutating one in place is a bug this codebase
         has already paid for once (see the comment in `get_ems_data`).
+
+        With *per_load*, returns ``(combined, {id: [Wh]})``: what went in, kept apart, so
+        the chart can draw each appliance as its own band and take exactly that much back
+        out of the Load bar. Split here rather than fetched again by the caller because a
+        second read happens a poll cycle later and need not agree with this one.
         """
         base = list(gesamtlast or [])
         if not base or not self._instances:
-            return base
+            return (base, {}) if per_load else base
 
         resolution = int(time_frame_base or self.time_frame_base)
         anchor, now, _ = self._clock()
         extra = self.registry.total(anchor, len(base), resolution, now=now)
         if not any(extra):
-            return base
+            return (base, {}) if per_load else base
 
         combined = [max(0.0, value + bonus) for value, bonus in zip(base, extra)]
         logger.debug(
             "[LOADS] added %.0f Wh across %d slots to the load forecast",
             sum(combined) - sum(base), len(base),
         )
-        return combined
+        if not per_load:
+            return combined
+        return combined, self.registry.per_id(anchor, len(base), resolution, now=now)
 
     def contribution_total_wh(self):
         """Summed contribution over the horizon, for MQTT and the dashboard."""
@@ -374,6 +421,8 @@ class ManagedLoadManager:
         ctx_base = self._context()
         budget = self._initial_budget(ctx_base)
         self._last_ctx = ctx_base
+        # Slots already taken within each exclusive group, by the loads planned before.
+        taken = {}
 
         for item in self.instances:
             if not item.enabled:
@@ -381,6 +430,7 @@ class ManagedLoadManager:
                 # not when its contribution happens to expire. Until this dropped, the
                 # optimizer kept planning around an appliance the user had disabled.
                 self.registry.drop(item.id)
+                self.registry.drop(standby_contribution_id(item.id))
                 continue
             ctx = self._context_for(item, ctx_base)
             self._last_ctx_for[item.id] = ctx
@@ -389,19 +439,23 @@ class ManagedLoadManager:
                 self._hint_pv_counter(item)
             self._record_sample(item, ctx)
             defer = self.external_scheduler and item.kind_is_contingent()
-            if defer:
-                if item.waiting_for_schedule_since is None:
-                    item.waiting_for_schedule_since = ctx_base.now
-                if item.schedule_is_stale(ctx_base.now, self._schedule_max_age()):
-                    defer = False
-                    logger.warning(
-                        "[LOADS] '%s' has had no schedule from the optimizer for over "
-                        "%d s - deciding from its own plan until one arrives",
-                        item.id, self._schedule_max_age(),
-                    )
+            if not defer:
+                item.fallback_active = False
+                item.offered_at = None
+            item_budget = self._group_budget(item, budget, taken, ctx.slot_count)
             contribution, release = item.evaluate(
-                ctx, budget_wh=budget, defer_gate=defer
+                ctx, budget_wh=item_budget, defer_gate=defer
             )
+            if defer:
+                defer, replan = self._settle_handover(item, ctx_base)
+                if replan:
+                    # The gate was left for the optimizer and the optimizer is not
+                    # answering. Rare path, and the models' demand() is a pure function
+                    # of the context, so planning again is cheaper than predicting the
+                    # demand before the first pass.
+                    contribution, release = item.evaluate(
+                        ctx, budget_wh=item_budget, defer_gate=False
+                    )
             if defer:
                 # Its energy reaches the optimizer as something to place, not as part
                 # of the household profile. Registering it here as well would have the
@@ -412,6 +466,8 @@ class ManagedLoadManager:
                 if item.kind_is_contingent():
                     self._record_decision(item, ctx, release, origin=ORIGIN_SELF)
             self._consume_budget(budget, item.last_plan)
+            self._take_group_slots(item, taken)
+            self._publish_standby(item, ctx)
 
         self.stats.cycles += 1
         self.stats.last_cycle = ctx_base.now.isoformat()
@@ -419,31 +475,117 @@ class ManagedLoadManager:
 
     # -- handing the placing to something that can do it better -----------------------------
 
+    def _settle_handover(self, item, ctx_base):
+        """
+        Who owns this load's placement for the rest of the cycle.
+
+        Called after ``evaluate``, so it judges the demand just computed rather than
+        last cycle's: only a load that is being offered to the optimizer can be
+        waiting on one. Returns ``(defer, replan)`` - whether the optimizer keeps the
+        placement, and whether the load has to be planned again with its gate settled
+        because it does not.
+
+        The two flags are this handover's record, and `schedulable` reads them: it
+        takes a fallback placement back out of the registry only where
+        ``fallback_active`` says there is one.
+        """
+        if not item.offers_demand():
+            # Nothing to place, so nothing is being waited for - this used to warn
+            # every cycle for a dishwasher that simply was not loaded. `evaluate`
+            # settled the gate itself. The clock starts again when demand comes back:
+            # keeping the old schedule time as well declared a load scheduled
+            # yesterday stale on its first cycle this morning.
+            item.waiting_for_schedule_since = None
+            item.last_schedule_at = None
+            # Neither offered nor falling back. Both flags are cleared by whoever ends
+            # the handover, and for an idle load that is nobody else: `schedulable`
+            # filters it out before the line that clears them, so they would stay up
+            # on the card for good - reading as a failing optimizer rather than as no
+            # work to do.
+            item.fallback_active = False
+            item.offered_at = None
+            return False, False
+
+        if item.waiting_for_schedule_since is None:
+            item.waiting_for_schedule_since = ctx_base.now
+        if not item.schedule_is_stale(ctx_base.now, self._schedule_max_age()):
+            item.fallback_active = False
+            return True, False
+
+        logger.warning(
+            "[LOADS] '%s' has had no schedule from the optimizer for "
+            "over %d s - deciding from its own plan until one arrives",
+            item.id, self._schedule_max_age(),
+        )
+        # This cycle puts the placement into the household forecast, so `schedulable`
+        # has to take it back out when it next offers the load, and an answer landing
+        # late must not read as "the offer worked".
+        item.fallback_active = True
+        item.offered_at = None
+        return False, True
+
     def _schedule_max_age(self):
         """
         How long a load may go unscheduled before it falls back to its own plan.
 
-        Two cycles: one missed run is a slow solve, two is something wrong. Short
-        enough that a dead optimizer does not leave a pump latched on for an hour,
-        long enough not to flap on a single late answer.
+        Two planners cannot own the same load at once. While the optimizer is the
+        planner, a fallback offered in between would reach the household forecast
+        *and* stay up for the solver to place again - the same energy twice, which is
+        exactly how a heat pump's afternoon slot doubled on a live install: with the
+        old fixed age (two managed-load cycles) the answer of an optimizer running
+        every five minutes was "overdue" forever, so every cycle built a fallback plan
+        on top of the schedule it kept being offered.
+
+        So the age is the longest quiet stretch this optimizer's scheduling produces,
+        plus a small grace. Two sources, in order of knowledge: the interval this app
+        runs the solver at, when known - its quarter-hour alignment can hold runs
+        back for nearly twice that, so the figure doubles - else the load's own
+        cycle, right for a small fast app and too eager beside a slow one. An
+        interval of zero or less is "unknown": the old cycle-based age stands, which
+        leaves a fast external solver as it was and never makes anything worse.
+
+        The solver's own run time comes on top: the schedule lands when a run ends,
+        and a run that takes minutes moves that end by minutes. Ignoring it fired
+        this warning between every pair of runs of a 20-minute solve (#366).
         """
+        interval = int(self.scheduler_interval or 0)
+        if interval > 0:
+            runtime = max(0, int(self.scheduler_runtime or 0))
+            return interval * 2 + runtime + SCHEDULER_GRACE_SECONDS
         return max(120, self.cycle_seconds * 2)
 
     def schedulable(self):
         """
         The contingent loads, as records for an optimizer that can place them itself.
 
+        Two planners must never own one load at once: the fallback's placement is in
+        the household forecast, so offering the same load beside it would have the
+        solver place energy the profile already carries. This is where that is
+        decided, and deciding it *here* is the point - a solver asking for records is
+        a solver that is alive, so the load goes back to it in the same breath as its
+        contribution leaves the registry. Nothing can be placed twice, and the
+        handover is a decision per run rather than a latch: until this call the
+        fallback owned the load, after it the solver does, and an answer that never
+        comes puts the fallback back on the next cycle.
+
+        The drop has to reach the registry before the request is built, which is why
+        `__run_optimization_loop` asks for the records first and assembles the
+        household profile afterwards.
+
         Nothing in a record names an appliance: a sauna and a hot-water tank produce
         the same shape from the same code, because what the energy is *for* lives in
         the demand model that worked the numbers out.
         """
+        _, now, _ = self._clock()
         records = []
         for item in self.instances:
             if not item.enabled or not item.kind_is_contingent():
                 continue
-            demand = item.last_demand
-            if demand is None or demand.total_wh <= 0 or demand.max_power_w <= 0:
+            # One rule with the handover - see `_offerable`. A store planned by
+            # temperature is offered even when it wants nothing right now.
+            if not item.offers_demand():
                 continue
+            demand = item.last_demand
             ctx = self._last_ctx_for.get(item.id)
             slots = ctx.slot_count if ctx else len(demand.feasible or [])
             # Read from *now*, not from whenever the cycle last ran: how far into a run
@@ -457,8 +599,16 @@ class ManagedLoadManager:
                 "max_power_w": float(demand.max_power_w),
                 "value_eur_per_wh": self._value_of(item),
                 "feasible": _padded(demand.feasible, slots),
+                # Per slot, what a Wh is worth against the best slot; the demand above
+                # is in those units. Absent means every slot is equal.
+                "efficiency": _padded_efficiency(demand.efficiency, slots),
+                "exclusive_group": item.exclusive_group,
                 "min_runtime_slots": item.min_runtime_slots(ctx) if ctx else 1,
-                "urgent_wh": float(demand.total_wh) if demand.urgent else 0.0,
+                "urgent_wh": (
+                    float(demand.total_wh) if demand.urgent and demand.store is None
+                    else 0.0
+                ),
+                "store": demand.store,
                 "committed_on_slots": committed_on,
                 "committed_off_slots": committed_off,
                 "already_running": item.is_running(),
@@ -475,6 +625,14 @@ class ManagedLoadManager:
                     * demand.max_power_w * (ctx.hours_per_slot() if ctx else 1.0)
                 ),
             })
+            # Only now, with the record actually going out: a load dropped by one of
+            # the guards above was never offered and must keep whatever it had.
+            item.offered_at = now
+            if item.fallback_active:
+                # Handing it back - and taking the fallback's placement out of the
+                # household forecast, so this run's profile no longer carries it.
+                item.fallback_active = False
+                self.registry.drop(item.id)
         return records
 
     def adopt_schedules(self, schedules, cost=None):
@@ -483,7 +641,11 @@ class ManagedLoadManager:
 
         Loads the optimizer did not answer for keep the plan this module worked out on
         its own - a solver that failed, or was swapped out, must not leave a pool with
-        no way to decide anything.
+        no way to decide anything. A load that was *offered* and still came back
+        unanswered is the sharp case: `schedulable()` took its fallback placement out
+        of the household forecast on the way out, so if its last real schedule is by
+        now old enough to count as silence, the fallback has to be put back here and
+        not one poll cycle later.
 
         *cost* is what the household pays extra for them, measured by the optimizer
         against a run without them. It is the figure the price limit promises, so it is
@@ -502,12 +664,23 @@ class ManagedLoadManager:
         _, now, _ = self._clock()
 
         adopted = 0
+        unanswered = []
+        max_age = self._schedule_max_age()
         for item in self.instances:
             if not item.enabled or not item.kind_is_contingent():
                 continue
             schedule = schedules.get(item.id)
             if schedule is None:
+                if item.offered_at is not None:
+                    item.offered_at = None
+                    if item.schedule_is_stale(now, max_age):
+                        item.fallback_active = True
+                        unanswered.append(item.id)
                 continue
+            # The optimizer has spoken, so the offer is settled and the solver owns
+            # the placement until it stops answering.
+            item.offered_at = None
+            item.fallback_active = False
             ctx = self._last_ctx_for.get(item.id)
             if ctx is None:
                 continue
@@ -517,6 +690,18 @@ class ManagedLoadManager:
                 self._publish_release(item, release)
                 self._record_decision(item, ctx, release, origin=ORIGIN_OPTIMIZER)
                 adopted += 1
+                # The schedule displaced whatever the fallback planner had placed - the
+                # standby term has to follow, or a slot newly scheduled keeps carrying a
+                # standby Wh for it until the next poll.
+                self._publish_standby(item, ctx)
+        for entry_id in unanswered:
+            # Re-plans and publishes in one step, which is what puts the placement
+            # back into the household forecast the offer had just emptied.
+            logger.warning(
+                "[LOADS] '%s' was offered to the optimizer and came back unanswered "
+                "- deciding from its own plan until a schedule arrives", entry_id,
+            )
+            self.refresh(entry_id)
         return adopted
 
     def _at_now(self, ctx, now):
@@ -563,6 +748,7 @@ class ManagedLoadManager:
             return False
         if not item.enabled:
             self.registry.drop(item.id)
+            self.registry.drop(standby_contribution_id(item.id))
             return False
 
         ctx_base = self._context()
@@ -575,6 +761,7 @@ class ManagedLoadManager:
         ctx = self._context_for(item, ctx_base)
         contribution, release = item.evaluate(ctx, budget_wh=budget)
         self._store_result(item, contribution, release)
+        self._publish_standby(item, ctx)
         return True
 
     def _store_result(self, item, contribution, release):
@@ -584,6 +771,66 @@ class ManagedLoadManager:
         else:
             self.registry.drop(item.id)
         self._publish_release(item, release)
+
+    def _publish_standby(self, item, ctx):
+        """
+        Carry the appliance's permanent draw in the household forecast.
+
+        A meter that stands out of the base load (subtracted, or an EVCC loadpoint
+        series EVCC nets off `group:home`) takes its standby draw out with it: the
+        circulation pumps and controls that run whatever the compressor does. The
+        appliance's *planned* energy is added back by the plan or the solver; this
+        adds the rest back as a profile contribution, so the household forecast
+        carries a draw the house genuinely makes around the clock.
+
+        Per slot it only fills where nothing is scheduled: a slot the appliance is
+        running in already carries its whole draw through the plan or the solver's
+        schedule, standby systems included, and stacking the standby there would
+        count those watts twice. While it runs, the last idle reading is kept rather
+        than read as zero - the draw does not vanish because the compressor started.
+
+        Nothing is published without a threshold: the feature is off, the meter is
+        part of the base load, and the draw is already counted there. Whether this
+        load has a standby term at all is `ManagedLoad.standby_forecast_active()` -
+        the same answer the status payload and the MQTT topic report, asked once so
+        the three cannot drift apart. The measured figure goes with it: the setting
+        is hot-reloadable, and a threshold taken back to zero must not leave the last
+        reading behind to be published forever.
+
+        The contribution is dropped *before* it is built rather than replaced in one
+        step only when the new one exists - set() is atomic under the registry lock,
+        and a reader on the optimizer path must never see the household minus its
+        standby because a cycle happened to fall between the two writes.
+        """
+        if not item.enabled or not item.standby_forecast_active():
+            self.registry.drop(standby_contribution_id(item.id))
+            item.last_standby_w = None
+            return
+        measured = item.model.standby_power_now(ctx.readings or {})
+        if measured is not None:
+            item.last_standby_w = measured
+        if not item.last_standby_w or item.last_standby_w <= 0:
+            self.registry.drop(standby_contribution_id(item.id))
+            return
+
+        wh_per_slot = item.last_standby_w * ctx.hours_per_slot()
+        slots = [
+            0.0 if index < len(item.last_plan) and item.last_plan[index] > 0
+            else wh_per_slot
+            for index in range(ctx.slot_count)
+        ]
+        self.registry.set(
+            LoadContribution(
+                id=standby_contribution_id(item.id),
+                slots_wh=slots,
+                anchor=ctx.anchor,
+                time_frame_base=ctx.time_frame_base,
+                valid_until=ctx.now + item.internal_ttl(),
+                kind=KIND_PROFILE,
+                source=getattr(item.model, "last_source", SOURCE_INTERNAL)
+                if item.type in EXTERNAL_TYPES else SOURCE_INTERNAL,
+            )
+        )
 
     def _record_decision(self, item, ctx, release, origin):
         """
@@ -635,7 +882,12 @@ class ManagedLoadManager:
 
     def _clock(self):
         now = self._now()
-        anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        if now.tzinfo is None:
+            anchor = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        else:
+            # True local midnight: .replace() keeps now's UTC offset, which is
+            # an hour off on a DST day - see timeseries_grid.local_midnight.
+            anchor = local_midnight(now.tzinfo, now)
         slot_count = self.horizon_hours * 3600 // self.time_frame_base
         return anchor, now, slot_count
 
@@ -654,9 +906,19 @@ class ManagedLoadManager:
             feed_in_eur_per_wh=self._series(self.sources.feed_in_price, slot_count),
             pv_surplus_wh=self._surplus(slot_count),
             solar_wh=self._series(self.sources.pv_forecast, slot_count),
+            outdoor_temp_c=self._outdoor(slot_count),
             ambient_temp_c=[],
             readings={},
         )
+
+    def _outdoor(self, slot_count):
+        """The raw outdoor forecast per slot, or [] when there is none."""
+        try:
+            hourly = self.sources.temperature_forecast() or []
+        except Exception:  # pylint: disable=broad-except
+            logger.debug("[LOADS] outdoor forecast unavailable", exc_info=True)
+            return []
+        return self._expand_hourly(hourly, slot_count) if hourly else []
 
     def _context_for(self, item, ctx_base):
         """Per-instance context: its own sensors and its own ambient series."""
@@ -673,6 +935,7 @@ class ManagedLoadManager:
             feed_in_eur_per_wh=ctx_base.feed_in_eur_per_wh,
             pv_surplus_wh=ctx_base.pv_surplus_wh,
             solar_wh=ctx_base.solar_wh,
+            outdoor_temp_c=ctx_base.outdoor_temp_c,
             ambient_temp_c=ambient,
             ambient_source=ambient_source,
             ambient_measured_c=measured,
@@ -1086,6 +1349,30 @@ class ManagedLoadManager:
         return [per_slot] * ctx.slot_count
 
     @staticmethod
+    def _group_budget(item, budget, taken, slot_count):
+        """
+        The budget this load may plan into, with its group's taken slots closed.
+
+        The fallback planner places loads one after another in priority order, so a
+        compressor shared by two of them goes to whichever comes first, slot by slot -
+        the same rule the solver applies all at once.
+        """
+        occupied = taken.get(item.exclusive_group) if item.exclusive_group else None
+        if not occupied:
+            return budget
+        base = list(budget) if budget is not None else [float("inf")] * slot_count
+        return [
+            0.0 if index in occupied else value for index, value in enumerate(base)
+        ]
+
+    @staticmethod
+    def _take_group_slots(item, taken):
+        if not item.exclusive_group or not item.last_plan:
+            return
+        occupied = taken.setdefault(item.exclusive_group, set())
+        occupied.update(index for index, value in enumerate(item.last_plan) if value > 0)
+
+    @staticmethod
     def _consume_budget(budget, plan):
         if budget is None or not plan:
             return
@@ -1175,6 +1462,11 @@ class ManagedLoadManager:
                 # averages exactly the window, where a point sample of a passing cloud
                 # would speak for the whole of it.
                 "pv_counter_kwh": self._pv_counter(),
+                # A heat meter's running total, where one is configured. Differenced
+                # across a window like the PV counter, it makes the COP a measurement.
+                "heat_counter_kwh": self._reading_as_float(
+                    ctx.readings.get("heat_sensor"), None
+                ),
                 "solar_w": self._forecast_solar_w(ctx),
                 "ambient_measured_c": ctx.ambient_measured_c,
                 "ambient_forecast_c": ctx.ambient_forecast_c,
@@ -1437,6 +1729,12 @@ class ManagedLoadManager:
     def _load_status(self, item):
         """One load's status, plus what the manager knows about its site."""
         status = item.status()
+        # Per load, because the subsystem-level flag says only that the optimizer *can*
+        # place loads. A profile load is never one of them, and describing it as
+        # scheduled hides the one true thing about it: it is in the load forecast.
+        status["scheduled_by_optimizer"] = bool(
+            self.external_scheduler and item.kind_is_contingent()
+        )
         bias = self.ambient_bias_state(item.id)
         if bias is not None:
             status["ambient_bias"] = bias

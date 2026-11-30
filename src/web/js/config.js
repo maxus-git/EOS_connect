@@ -66,6 +66,7 @@ class ConfigurationManager {
         this.schema = null;        // array of field defs from /api/config/schema
         this.values = {};          // flat {dot.key: value}
         this.originalValues = {};  // snapshot for dirty detection
+        this.resolvedValues = {};  // what the merge derives, not what it stores
         this.level = localStorage.getItem("config_level") || "standard";
         this.activeSection = null;
         this.toastContainer = null;
@@ -110,9 +111,14 @@ class ConfigurationManager {
      * Fetch schema and current values from the API.
      */
     async _loadData() {
-        const [schemaRes, valuesRes] = await Promise.all([
+        const [schemaRes, valuesRes, resolvedRes] = await Promise.all([
             fetch("api/config/schema"),
             fetch("api/config/export"),
+            // Values the merge derives rather than stores - the EVCC data
+            // source resolves its own entity names, address and battery
+            // capacity. They are deliberately absent from /export, which is
+            // the store and doubles as the backup payload.
+            fetch("api/config/resolved"),
         ]);
 
         if (!schemaRes.ok) {
@@ -137,6 +143,8 @@ class ConfigurationManager {
         if (Array.isArray(schemaData.location_based_pv_sources)) {
             LOCATION_BASED_PV_SOURCES = schemaData.location_based_pv_sources;
         }
+        // Per-type starting values for managed loads; see _applyTypeDefaults.
+        this.managedLoadPresets = schemaData.managed_load_presets || {};
         const raw = await valuesRes.json();
 
         // Flatten export to dot-notation
@@ -149,6 +157,22 @@ class ConfigurationManager {
         for (const f of this.schema) {
             if (!(f.key in this.values) && !LIST_SECTIONS.has(f.section)) {
                 this.values[f.key] = f.default;
+            }
+        }
+
+        // Derived values go in as if they had been stored, and into
+        // originalValues with them: they are not the user's edit, so they must
+        // never count as a change and never be written back on save.
+        this.resolvedValues = {};
+        if (resolvedRes && resolvedRes.ok) {
+            try {
+                const resolved = await resolvedRes.json();
+                this.resolvedValues = resolved || {};
+                for (const [k, v] of Object.entries(this.resolvedValues)) {
+                    this.values[k] = v;
+                }
+            } catch (e) {
+                console.warn("[ConfigManager] resolved values unavailable:", e);
             }
         }
 
@@ -213,8 +237,8 @@ class ConfigurationManager {
     _buildHeader() {
         const levelOptions = [
             { val: "getting_started", label: "Getting Started" },
-            { val: "standard",        label: "Standard" },
-            { val: "expert",          label: "Expert" },
+            { val: "standard", label: "Standard" },
+            { val: "expert", label: "Expert" },
         ];
         const opts = levelOptions.map(o =>
             `<option value="${o.val}" ${o.val === this.level ? "selected" : ""}>${o.label}</option>`
@@ -248,6 +272,12 @@ class ConfigurationManager {
                     <input type="file" id="cfg-import-file" accept=".json"
                            style="display:none;"
                            onchange="configurationManager._importConfig(this.files[0])">
+                    <button onclick="configurationManager.restartNow('restarted from the settings header')"
+                            class="config-btn config-btn-secondary config-header-tool"
+                            style="padding:5px 10px;font-size:0.8em;"
+                            title="Restart EOS Connect">
+                        <i class="fas fa-rotate"></i>
+                    </button>
                     <button onclick="closeFullScreenOverlay(); showSetupWizard();"
                             style="background:#4a9eff;color:#fff;border:none;border-radius:6px;padding:5px 12px;font-size:0.8em;cursor:pointer;display:inline-flex;align-items:center;gap:5px;"
                             title="Run Setup Wizard">
@@ -297,7 +327,11 @@ class ConfigurationManager {
         return this._orderedSections().map(sec => {
             const meta = CONFIG_SECTIONS[sec] || { icon: "fa-circle", label: sec };
             const cls = sec === this.activeSection ? "active" : "";
-            const visibleCount = this._fieldsForSection(sec).length;
+            const fields = this._fieldsForSection(sec);
+            // A section whose fields are all dependency-hidden (EVCC's URL while
+            // EVCC is already the data source) has nothing to answer; rendering
+            // it gave the settings an empty page that reads as something broken.
+            const visibleCount = fields.filter(f => !this._isDependencyHidden(f)).length;
             if (visibleCount === 0) {
                 return "";
             }
@@ -418,10 +452,7 @@ class ConfigurationManager {
         const groups = this._groupFields(fields);
 
         // Restart banner
-        let html = `<div class="config-restart-banner" id="cfg-restart-banner">
-            <i class="fas fa-rotate"></i>
-            <span id="cfg-restart-msg">Restart required for changes to take effect.</span>
-        </div>`;
+        let html = this._restartBannerHtml();
 
         // Unmet dependencies banner
         html += `<div class="config-unmet-deps-banner" id="cfg-unmet-deps-banner">
@@ -476,13 +507,127 @@ class ConfigurationManager {
     // ── Individual field rendering ──────────────────────────────
 
     /**
+     * Render a sensor field that EVCC fills in, as a read-only status row.
+     *
+     * EVCC mode resolves the sensor names itself (group:home, battery.soc, …) —
+     * the user should see *what* EVCC supplies here rather than an empty input
+     * inviting the Home Assistant entity id that once stood in the field.
+     * The Test button is kept: it probes the resolved name, which reads better
+     * than a status line with no way to verify it.
+     */
+    _renderEvccManagedField(f, val) {
+        const label = this._prettyLabel(f.key);
+        const resolved = String(val || "").trim();
+        const docsHref = f.help_url
+            ? docsUrl(`user-guide/${f.help_url.split("#")[0]}`)
+            + `?level=${encodeURIComponent(this.level)}`
+            + (f.help_url.includes("#") ? `#${f.help_url.split("#")[1]}` : "")
+            : "";
+        const helpText = f.description
+            ? `<div class="config-help-text always-visible" id="cfg-help-${this._cssKey(f.key)}">
+                ${this._escapeHtml(f.description)} <a href="${docsHref}" target="_blank" rel="noopener">
+                Learn more <i class="fas fa-external-link-alt" style="font-size:0.8em;"></i></a>
+            </div>`
+            : "";
+        // An empty resolution is a finding to show, not an input to fill: the
+        // additional load resolves from a title under Data Source, and nothing
+        // here asks for an entity id this source cannot answer.
+        if (!resolved) {
+            return `
+            <div class="config-field" data-key="${f.key}" id="cfg-field-${this._cssKey(f.key)}">
+                <div class="config-field-label">
+                    <span>${label}</span>
+                    <span class="config-badge config-badge-unavailable">
+                        <i class="fas fa-car" aria-hidden="true"></i> not configured
+                    </span>
+                    ${f.description ? `<button class="config-help-btn" tabindex="-1" onclick="configurationManager._toggleHelp('${f.key}')" title="Help">
+                        <i class="fas fa-circle-question"></i></button>` : ""}
+                </div>
+                <div class="config-field-input">
+                    <input type="text" value="not provided by EVCC" readonly
+                        class="config-input config-input-readonly" />
+                </div>
+                ${helpText}
+            </div>`;
+        }
+        return `
+            <div class="config-field" data-key="${f.key}" id="cfg-field-${this._cssKey(f.key)}">
+                <div class="config-field-label">
+                    <span>${label}</span>
+                    <span class="config-badge config-badge-evcc">
+                        <i class="fas fa-car" aria-hidden="true"></i> from EVCC
+                    </span>
+                    ${f.description ? `<button class="config-help-btn" tabindex="-1" onclick="configurationManager._toggleHelp('${f.key}')" title="Help">
+                        <i class="fas fa-circle-question"></i></button>` : ""}
+                </div>
+                <div class="config-field-input">
+                    <input type="text" value="${this._escapeAttr(resolved)}" readonly
+                        class="config-input config-input-readonly" />
+                </div>
+                ${helpText}
+            </div>${this._renderNotice(f)}${this._renderEntityTester(f, null)}`;
+    }
+
+    /**
+     * A note under the field, shown while its condition holds.
+     *
+     * Not a validation error and not part of the description: it is about the
+     * *setup* around the field - something EVCC cannot answer and a second
+     * connection would. It carries a link to the section that resolves it,
+     * because "configure it elsewhere" without saying where is a dead end.
+     */
+    _renderNotice(f, entryValues = null) {
+        const notice = f.notice_when;
+        if (!notice || !this._conditionsMet(notice.when, entryValues)) {
+            return "";
+        }
+        // The note belongs to its field, exactly as the Test button does. It is a
+        // sibling of the field div rather than a child, so it does not inherit the
+        // field's hidden class and has to be told - without this it outlived the
+        // field it explains. On the Price and PV pages, where the sensor name is
+        // gated away as soon as EVCC is picked as that source, the leftover note
+        // advised picking EVCC as the source: the thing already done.
+        const hidden = this._isDependencyHidden(f, entryValues) ? " hidden" : "";
+        const link = notice.link
+            ? `<a href="#" onclick="configurationManager._selectSection('${notice.link}'); return false;">
+                   Set it up <i class="fas fa-arrow-right" style="font-size:0.8em;"></i></a>`
+            : "";
+        return `
+            <div class="config-field config-field-notice${hidden}" data-notice-for="${f.key}">
+                <i class="fas fa-circle-info" aria-hidden="true"></i>
+                <span>${this._escapeHtml(notice.text)} ${link}</span>
+            </div>`;
+    }
+
+    /**
      * Render a single config field.
      * @param {Object} f - Field definition from schema
      * @returns {string} Field HTML
      */
     _renderField(f, entryValues = null) {
-        const val = this.values[f.key] ?? f.default;
+        // A managed-load field set to null on purpose - one its type derives, or "no
+        // limit" - shows empty, not the schema default: that default is the pool's.
+        const explicitNull = f.key.startsWith("managed_loads.")
+            && f.key in this.values && this.values[f.key] === null;
+        const val = explicitNull ? null : (this.values[f.key] ?? f.default);
         const isHidden = this._isDependencyHidden(f, entryValues) ? " hidden" : "";
+
+        // A field EVCC manages (labels: "evcc_managed") reads out instead of
+        // asking, whenever EVCC is the data source and the viewer is below the
+        // expert level. The value shown is the resolved EVCC source, not an
+        // input the user would have to fill twice.
+        // ...and only where the resolution actually produced a value. EVCC
+        // reports a battery's SoC limits through a capability not every
+        // integration implements, so "EVCC manages this" is a per-site fact,
+        // not a property of the field. Rendering it read-only regardless left
+        // a field the user had to set and could not.
+        const evccManaged = (f.labels || []).includes("evcc_managed")
+            && this.values["data_source.type"] === "evcc"
+            && Object.prototype.hasOwnProperty.call(this.resolvedValues || {}, f.key)
+            && (LEVEL_ORDER[this.level] ?? 2) < (LEVEL_ORDER.expert ?? 2);
+        if (evccManaged) {
+            return this._renderEvccManagedField(f, val);
+        }
 
         let inputHtml;
         switch (f.type) {
@@ -519,8 +664,8 @@ class ConfigurationManager {
         const [helpPage, helpAnchor] = f.help_url ? f.help_url.split("#") : [];
         const docsHref = f.help_url
             ? docsUrl(`user-guide/${helpPage}`)
-              + `?level=${encodeURIComponent(this.level)}`
-              + (helpAnchor ? `#${helpAnchor}` : "")
+            + `?level=${encodeURIComponent(this.level)}`
+            + (helpAnchor ? `#${helpAnchor}` : "")
             : "";
         const docsLink = f.help_url
             ? ` <a href="${docsHref}" target="_blank" rel="noopener">
@@ -545,8 +690,7 @@ class ConfigurationManager {
                 </div>
                 ${helpText}
                 <div class="config-field-error" id="cfg-err-${this._cssKey(f.key)}"></div>
-            </div>${this._renderEntityTester(f, entryValues)}${
-                this._renderTemperatureCoordinateNotice(f)}`;
+            </div>${this._renderNotice(f, entryValues)}${this._renderEntityTester(f, entryValues)}${this._renderTemperatureCoordinateNotice(f)}`;
     }
 
     /**
@@ -956,10 +1100,7 @@ class ConfigurationManager {
         // Collect PV installations from store — keys like pv_forecast.0.name, pv_forecast.1.name, etc.
         const installations = this._getPvInstallations();
 
-        let html = `<div class="config-restart-banner" id="cfg-restart-banner">
-            <i class="fas fa-rotate"></i>
-            <span id="cfg-restart-msg">Restart required for changes to take effect.</span>
-        </div>`;
+        let html = this._restartBannerHtml();
 
         html += `<div class="config-section-title">
             <i class="fa-solid ${meta.icon}" style="color:#4a9eff;"></i>
@@ -1041,10 +1182,7 @@ class ConfigurationManager {
 
         const entries = this._getListEntries(section);
 
-        let html = `<div class="config-restart-banner" id="cfg-restart-banner">
-            <i class="fas fa-rotate"></i>
-            <span id="cfg-restart-msg">Restart required for changes to take effect.</span>
-        </div>`;
+        let html = this._restartBannerHtml();
 
         html += `<div class="config-section-title">
             <i class="fa-solid ${meta.icon || card.icon || "fa-sliders"}" style="color:#4a9eff;"></i>
@@ -1123,8 +1261,41 @@ class ConfigurationManager {
             // Deliberately not added to originalValues, so every field counts as
             // changed and is sent on save.
         }
+        if (section === "managed_loads") {
+            this._applyTypeDefaults(newIdx, this.values[`${section}.${newIdx}.type`]);
+        }
 
         this._selectSection(section);
+    }
+
+    /**
+     * Seed a managed-load entry with what its type starts from.
+     *
+     * The schema holds one default per field, and for the heated stores it is the
+     * pool's - so an entry seeded from the schema alone saved a sauna aiming at 28 C
+     * and a house with a pool's volume. The preset values replace them; the fields a
+     * type derives for itself (a house's volume from its living area) are left empty
+     * so the runtime fills them from the entry's own inputs.
+     * @param {number|string} idx - Entry index
+     * @param {string} type - The entry's type
+     * @returns {boolean} True if a preset was applied
+     */
+    _applyTypeDefaults(idx, type) {
+        const preset = (this.managedLoadPresets || {})[type];
+        if (!preset) {
+            return false;
+        }
+        const prefix = `managed_loads.${idx}.`;
+        for (const [subKey, value] of Object.entries(preset.defaults || {})) {
+            if (subKey === "id" || subKey === "type") {
+                continue;
+            }
+            this.values[prefix + subKey] = value;
+        }
+        for (const subKey of preset.derived_keys || []) {
+            this.values[prefix + subKey] = null;
+        }
+        return true;
     }
 
     /**
@@ -1340,6 +1511,45 @@ class ConfigurationManager {
     _onFieldChange(key, value) {
         this.values[key] = value;
 
+        // Special handling for managed_loads type changes: clear season fields if the new type doesn't support seasons
+        const managedLoadTypeMatch = key.match(/^managed_loads\.(\d+)\.type$/);
+        if (managedLoadTypeMatch && this._applyTypeDefaults(managedLoadTypeMatch[1], value)) {
+            // A new type starts from its own values, not from the last type's: redraw
+            // the entry so the form shows them, and send them on save.
+            this._selectSection("managed_loads");
+            return;
+        }
+        if (managedLoadTypeMatch) {
+            const idx = managedLoadTypeMatch[1];
+            const seasonStartKey = `managed_loads.${idx}.season_start`;
+            const seasonEndKey = `managed_loads.${idx}.season_end`;
+
+            // Only pool_heatpump supports seasons
+            if (value !== "pool_heatpump") {
+                // If this type doesn't support seasons, clear any season values
+                if (this.values[seasonStartKey] || this.values[seasonEndKey]) {
+                    this.values[seasonStartKey] = "";
+                    this.values[seasonEndKey] = "";
+
+                    // Update the form inputs
+                    const startInput = document.querySelector(`input[data-key="${seasonStartKey}"]`);
+                    const endInput = document.querySelector(`input[data-key="${seasonEndKey}"]`);
+                    if (startInput) startInput.value = "";
+                    if (endInput) endInput.value = "";
+
+                    // Mark both as changed
+                    if (startInput) {
+                        startInput.classList.add("changed");
+                        startInput.value = "";
+                    }
+                    if (endInput) {
+                        endInput.classList.add("changed");
+                        endInput.value = "";
+                    }
+                }
+            }
+        }
+
         // Re-evaluate dependent field visibility
         this._updateDependencies(key);
 
@@ -1417,7 +1627,19 @@ class ConfigurationManager {
         if (!f.depends_on) {
             return false;
         }
-        for (const [depKey, allowed] of Object.entries(f.depends_on)) {
+        return !this._conditionsMet(f.depends_on, entryValues);
+    }
+
+    /**
+     * Whether every entry of a depends_on-shaped condition holds right now.
+     *
+     * Shared by the visibility gate and by notice_when, so a notice cannot drift
+     * away from the rule that decides whether the field is even shown. The
+     * backend's _dependency_met and the wizard's _isDependencyMet are the other
+     * two implementations of the same three cases.
+     */
+    _conditionsMet(conditions, entryValues = null) {
+        for (const [depKey, allowed] of Object.entries(conditions || {})) {
             // A key without a dot is resolved *within the entry*: in managed_loads,
             // "type" means this card's type. Two cards of different types have to be
             // judged independently, which is why pv_forecast never needed this — its
@@ -1428,7 +1650,16 @@ class ConfigurationManager {
 
             if (allowed === "!empty") {
                 if (!currentVal || currentVal === "") {
-                    return true;
+                    return false;
+                }
+                continue;
+            }
+            // "!value": the negative match — the condition holds while the
+            // governing key does NOT hold *value*. How evcc.url steps aside once
+            // data_source.type already points at EVCC.
+            if (typeof allowed === "string" && allowed.startsWith("!") && allowed.length > 1 && allowed !== "!empty") {
+                if (String(currentVal) === allowed.slice(1)) {
+                    return false;
                 }
                 continue;
             }
@@ -1439,16 +1670,16 @@ class ConfigurationManager {
                     a === currentVal || String(a) === String(currentVal)
                 );
                 if (!match) {
-                    return true;
+                    return false;
                 }
             } else {
-                // Single string value — hide if current value doesn't match
+                // Single string value — the condition needs an exact match
                 if (allowed !== currentVal && String(allowed) !== String(currentVal)) {
-                    return true;
+                    return false;
                 }
             }
         }
-        return false;
+        return true;
     }
 
     /**
@@ -1476,15 +1707,31 @@ class ConfigurationManager {
             }
         }
 
+        // A notice whose condition names a field on this same page has to be
+        // re-evaluated, and it is rendered rather than toggled - so re-render the
+        // section. Until now every notice condition pointed at the Data Source
+        // page, where navigating back rebuilt the section anyway and hid this.
+        const governsNotice = this.schema.some(
+            f => f.notice_when && f.notice_when.when
+                && changedKey in f.notice_when.when
+                && f.section === this.activeSection
+        );
+        if (governsNotice) {
+            this._selectSection(this.activeSection);
+            return;
+        }
+
         for (const f of this.schema) {
             if (f.depends_on && changedKey in f.depends_on) {
                 const hidden = this._isDependencyHidden(f);
-                // The field and its connection-test row travel together — a Test
-                // button for a field that is not applicable is a control that cannot
-                // do anything.
+                // The field, its connection-test row and its note travel together —
+                // a Test button for a field that is not applicable is a control that
+                // cannot do anything, and a note about it explains something that is
+                // no longer on screen.
                 const els = [
                     document.getElementById(`cfg-field-${this._cssKey(f.key)}`),
                     document.querySelector(`[data-entity-tester="${f.key}"]`),
+                    document.querySelector(`[data-notice-for="${f.key}"]`),
                 ];
                 for (const el of els) {
                     if (el) {
@@ -1529,8 +1776,9 @@ class ConfigurationManager {
         }
         for (const el of document.querySelectorAll("[data-timeseries-tester]")) {
             const domain = el.getAttribute("data-timeseries-tester");
-            const section = domain === "price" ? "price" : "pv_forecast_source";
-            const unitField = this.schema.find(f => f.key === `${section}.value_unit`);
+            const unitField = this.schema.find(
+                f => f.timeseries_domain === domain
+            );
             if (!unitField) {
                 continue;
             }
@@ -1664,7 +1912,7 @@ class ConfigurationManager {
                         error: `Value too long (${value.length} chars, max 2000)`,
                     });
                 } else if ((fd.type === "str" || fd.type === "sensor")
-                            && /<[a-zA-Z/!]/.test(value)) {
+                    && /<[a-zA-Z/!]/.test(value)) {
                     clientErrors.push({
                         key,
                         error: "HTML tags are not allowed in this field",
@@ -2092,6 +2340,129 @@ class ConfigurationManager {
     // ── Restart banner ──────────────────────────────────────────
 
     /**
+     * The restart-required banner, with the button that acts on it.
+     *
+     * One definition rather than the three identical copies this used to be:
+     * they were rendered from three different section paths and would have had
+     * to grow the button three times.
+     * @returns {string} Banner HTML
+     */
+    _restartBannerHtml() {
+        return `<div class="config-restart-banner" id="cfg-restart-banner">
+            <i class="fas fa-rotate"></i>
+            <span id="cfg-restart-msg">Restart required for changes to take effect.</span>
+            <button class="config-btn config-btn-primary config-restart-banner-btn"
+                    onclick="configurationManager.restartNow('applied changed settings')">
+                <i class="fas fa-rotate"></i> Restart now
+            </button>
+        </div>`;
+    }
+
+    /**
+     * Ask, then restart EOS Connect.
+     *
+     * Confirmation goes through the overlay the rest of the UI uses; there is
+     * no window.confirm anywhere in this project.
+     * @param {string} reason Recorded in the log, so it is clear what triggered it
+     */
+    restartNow(reason = "requested from the web interface") {
+        // Held on the manager rather than interpolated into the button's
+        // onclick: the reason is free text, and any quote in it would close the
+        // attribute early and take the rest of the markup with it.
+        this._pendingRestartReason = reason;
+
+        const pending = this.restartFields.length
+            ? `<p style="color:#ccc;font-size:0.9em;margin:0 0 14px 0;">
+                 Waiting to be applied: <strong>${this.restartFields.join(", ")}</strong>
+               </p>`
+            : "";
+
+        showFullScreenOverlay("Restart EOS Connect", `
+            <div style="padding:8px 4px;max-width:520px;">
+                ${pending}
+                <p style="color:#ccc;font-size:0.9em;margin:0 0 14px 0;">
+                    EOS Connect restarts in place and comes back on this address.
+                    Optimization and inverter control pause for a few seconds;
+                    your settings and history are not touched.
+                </p>
+                <div style="display:flex;gap:10px;justify-content:flex-end;">
+                    <button class="config-btn config-btn-secondary"
+                            onclick="closeFullScreenOverlay()">Cancel</button>
+                    <button class="config-btn config-btn-primary"
+                            id="cfg-restart-confirm"
+                            onclick="configurationManager._doRestart()">
+                        <i class="fas fa-rotate"></i> Restart now
+                    </button>
+                </div>
+            </div>`);
+    }
+
+    /**
+     * Post the restart and hand over to the progress overlay.
+     */
+    async _doRestart(reason) {
+        reason = reason || this._pendingRestartReason
+            || "requested from the web interface";
+
+        const btn = document.getElementById("cfg-restart-confirm");
+        if (btn) {
+            btn.disabled = true;
+            btn.innerHTML = `<i class="fas fa-rotate fa-spin"></i> Restarting ...`;
+        }
+
+        try {
+            const res = await fetch("api/config/restart", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ reason }),
+            });
+
+            if (res.status === 409) {
+                this._showToast("A restart is already under way.", "warning");
+                closeFullScreenOverlay();
+                return;
+            }
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
+        } catch (err) {
+            // The restart tears the socket down as it goes, so a dropped
+            // connection here is the expected case, not a failure: the server
+            // accepted the request and then stopped answering. Carry on to the
+            // progress overlay either way - it polls until the app is back, and
+            // if nothing was accepted it simply never leaves the first step.
+            console.warn("[EOS Connect] Restart request did not complete cleanly:", err);
+        }
+
+        closeFullScreenOverlay();
+        this._showRestartProgress();
+    }
+
+    /**
+     * Cover the page until the application answers again.
+     *
+     * Polls /api/boot/status, which exists only while a start is in progress -
+     * so its reappearance means the restart took, and its disappearance means
+     * the new process is fully up. Behind Home Assistant ingress the proxy
+     * answers 502 in between; that is a step on the way, not an error.
+     */
+    _showRestartProgress() {
+        if (window.bootProgress) {
+            window.bootProgress.reset();
+        }
+
+        const overlay = document.getElementById("overlay");
+        const waiting = document.getElementById("waiting_text");
+        const errorText = document.getElementById("waiting_error_text");
+        if (overlay) overlay.style.display = "flex";
+        if (waiting) waiting.innerText = "Restarting ...";
+        if (errorText) errorText.innerText = "";
+
+        // init() runs every second and takes over the overlay as soon as the
+        // boot status answers again; nothing more is needed here.
+    }
+
+    /**
      * Show the restart-required banner in the content area.
      */
     _showRestartBanner() {
@@ -2226,10 +2597,10 @@ class ConfigurationManager {
         this._ensureToastContainer();
 
         const styles = {
-            info:    { border: "#1aa1f3", icon: "fa-circle-info",            color: "#1aa1f3" },
-            success: { border: "#28a745", icon: "fa-check-circle",           color: "#28a745" },
-            warning: { border: "#ffc107", icon: "fa-exclamation-circle",     color: "#ffc107" },
-            error:   { border: "#dc3545", icon: "fa-exclamation-triangle",   color: "#dc3545" },
+            info: { border: "#1aa1f3", icon: "fa-circle-info", color: "#1aa1f3" },
+            success: { border: "#28a745", icon: "fa-check-circle", color: "#28a745" },
+            warning: { border: "#ffc107", icon: "fa-exclamation-circle", color: "#ffc107" },
+            error: { border: "#dc3545", icon: "fa-exclamation-triangle", color: "#dc3545" },
         };
         const s = styles[type] || styles.info;
 
@@ -2342,12 +2713,14 @@ class ConfigurationManager {
      * @returns {string} Panel HTML, or "" when the group has no timeseries fields
      */
     _renderTimeseriesTester(groupFields) {
-        const unitField = groupFields.find(f => f.key.endsWith(".value_unit"));
+        // The schema marks the anchor field: its timeseries_domain names the
+        // probe domain, its key carries the field prefix. No suffix sniffing,
+        // no hardcoded section-to-domain map — a new domain is one schema tag.
+        const unitField = groupFields.find(f => f.timeseries_domain);
         if (!unitField) {
             return "";
         }
-        const section = unitField.key.split(".")[0];
-        const domain = section === "price" ? "price" : "pv";
+        const domain = unitField.timeseries_domain;
         const hidden = this._isDependencyHidden(unitField) ? " hidden" : "";
 
         return `
@@ -2373,19 +2746,24 @@ class ConfigurationManager {
      * @param {string} domain - "price" or "pv"
      */
     async testTimeseries(domain) {
-        const section = domain === "price" ? "price" : "pv_forecast_source";
+        const unitField = (this.schema || []).find(
+            f => f.timeseries_domain === domain
+        );
         const resultEl = document.getElementById(`cfg-ts-result-${domain}`);
         const btnEl = document.getElementById(`cfg-ts-test-${domain}`);
-        if (!resultEl) {
+        if (!resultEl || !unitField) {
             return;
         }
 
+        // "price.feed_in_value_unit" -> "price.feed_in_"; unsaved form values
+        // for the whole connection group ride along with the probe request.
+        const keyPrefix = unitField.key.slice(0, -"value_unit".length);
         const body = { domain };
         for (const suffix of [
             "source", "data_url", "data_path", "data_token",
             "value_unit", "use_ha_central_data_source", "ha_sensor_name",
         ]) {
-            const key = `${section}.${suffix}`;
+            const key = `${keyPrefix}${suffix}`;
             if (this.values[key] !== undefined) {
                 body[key] = this.values[key];
             }
@@ -2410,7 +2788,12 @@ class ConfigurationManager {
             });
             const data = await res.json();
             resultEl.innerHTML = this._renderTimeseriesResult(data);
-            resultEl.className = `config-timeseries-result visible ${data.ok ? "ok" : "error"}`;
+            // Three states: green (clean), amber (works, but the probe has
+            // something to say — coverage, resolution rule, unit doubt), red.
+            const state = data.ok
+                ? ((data.warnings || []).length ? "warn" : "ok")
+                : "error";
+            resultEl.className = `config-timeseries-result visible ${state}`;
         } catch (err) {
             console.error("[ConfigurationManager] Timeseries test failed:", err);
             resultEl.className = "config-timeseries-result visible error";
@@ -2428,8 +2811,15 @@ class ConfigurationManager {
      * @returns {string} Result HTML
      */
     _renderTimeseriesResult(data) {
+        const warnings = (data.warnings || []).map(
+            w => `<div class="config-timeseries-warning">
+                    <i class="fas fa-triangle-exclamation"></i> ${this._escapeHtml(w)}
+                  </div>`
+        ).join("");
+
         if (!data.ok) {
-            return `<i class="fas fa-times-circle"></i> ${this._escapeHtml(data.error || "Test failed.")}`;
+            return `<i class="fas fa-times-circle"></i> ${this._escapeHtml(data.error || "Test failed.")}
+                ${warnings}`;
         }
 
         const resolution = data.resolution_seconds === 900 ? "15 min" : "hourly";
@@ -2440,15 +2830,14 @@ class ConfigurationManager {
                         <td>${this._escapeHtml(slot.unit)}</td></tr>`;
         }).join("");
 
-        const warnings = (data.warnings || []).map(
-            w => `<div class="config-timeseries-warning">
-                    <i class="fas fa-triangle-exclamation"></i> ${this._escapeHtml(w)}
-                  </div>`
-        ).join("");
+        // Where the series lands on the 48 h optimization window.
+        const coverage = Number.isInteger(data.covered_slots)
+            ? `, covers slots ${data.first_slot}–${data.last_slot}`
+            : "";
 
         return `<div><i class="fas fa-circle-check"></i>
                     ${data.entry_count} entries, ${resolution} resolution,
-                    read as ${this._escapeHtml(data.value_unit)}</div>
+                    read as ${this._escapeHtml(data.value_unit)}${coverage}</div>
                 <table class="config-timeseries-slots">${slots}</table>
                 ${warnings}`;
     }
@@ -2512,7 +2901,7 @@ class ConfigurationManager {
             return "";
         }
         return str.replace(/&/g, "&amp;").replace(/"/g, "&quot;")
-                  .replace(/'/g, "&#39;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+            .replace(/'/g, "&#39;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     }
 }
 
@@ -2550,5 +2939,5 @@ document.addEventListener("DOMContentLoaded", () => {
                 configurationManager._startRestartPoll();
             }
         })
-        .catch(() => {}); // non-critical
+        .catch(() => { }); // non-critical
 });

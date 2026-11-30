@@ -34,9 +34,11 @@ from .store import ConfigStore
 from .migration import (
     migrate_yaml_to_store,
     migrate_ha_options_to_store,
+    migrate_clear_deprecated_overrides,
     migrate_battery_price_unit_to_ct_kwh,
     migrate_managed_load_power_sensor_to_replaces_sensor,
     migrate_sensor_placeholders_to_empty,
+    migrate_managed_loads_season_cleanup,
     prune_migrated_yaml,
 )
 from .merger import build_merged_config
@@ -81,6 +83,10 @@ class ConfigWebModule:
         self._schema = ConfigSchema()
         self._store = None
         self._merged_config = None
+        # What the EVCC resolution derived on the last merge, flat and
+        # dot-keyed. Served to the settings UI, which otherwise reads the store
+        # and would show the stale names a switch to EVCC is meant to replace.
+        self._evcc_resolved: dict = {}
         self._hot_reload_callbacks = []
 
     # ------------------------------------------------------------------
@@ -131,6 +137,10 @@ class ConfigWebModule:
             self._schema,
         )
 
+        # One-time migration: clear deprecated per-section data source overrides
+        # if global data_source is properly configured (solves issue #320)
+        migrate_clear_deprecated_overrides(self._store)
+
         # One-time migration: battery.price_euro_per_wh_accu (€/Wh) -> battery.price_ct_kwh_accu (ct/kWh)
         migrate_battery_price_unit_to_ct_kwh(self._store)
 
@@ -141,6 +151,9 @@ class ConfigWebModule:
         # One-time migration: blank sensor names that were only ever schema hints,
         # so the interfaces' "not configured" handling can take over.
         migrate_sensor_placeholders_to_empty(self._store)
+
+        # One-time migration: clean up stale season values for managed loads that don't support seasons
+        migrate_managed_loads_season_cleanup(self._store)
 
         # Drop the migrated values from a legacy config.yaml so an empty store cannot
         # resurrect them — but only once the database is known to survive (#287).
@@ -240,11 +253,42 @@ class ConfigWebModule:
 
     def rebuild_config(self):
         """Rebuild the merged config from store + bootstrap."""
+        resolved: dict = {}
         self._merged_config = build_merged_config(
             self._config_manager.config,
             self._store,
             self._schema,
+            resolved_out=resolved,
         )
+        self._evcc_resolved = resolved
+
+    def resolve_pending(self, pending: dict) -> dict:
+        """What the merge would derive if *pending* were saved.
+
+        The setup wizard holds every answer until one final save, so asking
+        ``resolved_values`` during it describes the previous installation. This
+        answers for the configuration being typed instead - same merge, same
+        rules, one authority. Nothing is written.
+        """
+        resolved: dict = {}
+        build_merged_config(
+            self._config_manager.config,
+            self._store,
+            self._schema,
+            resolved_out=resolved,
+            pending=pending,
+        )
+        return resolved
+
+    def resolved_values(self) -> dict:
+        """Values the merge derives rather than stores, flat and dot-keyed.
+
+        Empty unless EVCC is the data source. The settings UI overlays these on
+        the stored values so a read-only "from EVCC" field shows what the app
+        actually runs with - they are deliberately absent from the store, and
+        therefore from ``/api/config/export`` and the backup file it doubles as.
+        """
+        return dict(self._evcc_resolved)
 
     # ------------------------------------------------------------------
     # Hot-reload (Phase 4 — registration point)

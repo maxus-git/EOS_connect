@@ -14,7 +14,9 @@ whatever shape is natural at the sending end and normalises it here:
   resolution is inferred from the length and resampled to whatever the optimizer is
   currently running on, so a pusher does not break when ``eos.time_frame`` changes.
 - ``{"total_wh": 8000, "deadline_hours": 24}`` - an energy contingent to be placed by the
-  planner rather than a fixed profile.
+  planner rather than a fixed profile. It may carry ``"efficiency": [...]`` in the same
+  shapes as ``values``: how much a Wh is worth in each slot relative to the best one,
+  for a heat pump whose COP the sender knows - see `loads.efficiency`.
 
 A load can also be pointed at a source EOS Connect fetches itself, which arrives here as
 already-normalised timestamped entries - see `profile_from_entries`. Both paths end in
@@ -28,7 +30,12 @@ network and a malformed array must produce a 400, never a corrupted ``gesamtlast
 import logging
 import math
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+
+try:  # running from src/ as a script — src/ is on sys.path
+    from timeseries_grid import KIND_EXTENSIVE, TimeseriesGridError, place_on_grid
+except ImportError:  # imported as src.loads (tests)
+    from ..timeseries_grid import KIND_EXTENSIVE, TimeseriesGridError, place_on_grid
 
 from .contribution import MAX_SLOT_WH, ttl_from_minutes
 
@@ -81,6 +88,8 @@ class PushedContingent:
     total_wh: float
     deadline_slot: object
     valid_until: datetime
+    # Per slot, relative to the best one; None when the sender did not say.
+    efficiency: list = None
 
 
 def _as_number(value, label):
@@ -223,7 +232,14 @@ def parse_push(payload, anchor, slot_count, time_frame_base, current_slot,
     valid_until = ttl_from_minutes(payload.get("ttl_minutes", default_ttl_minutes), now=now)
 
     if "total_wh" in payload:
-        return _parse_contingent(payload, slot_count, time_frame_base, current_slot, valid_until)
+        contingent = _parse_contingent(
+            payload, slot_count, time_frame_base, current_slot, valid_until
+        )
+        if payload.get("efficiency") is not None:
+            contingent.efficiency = _parse_efficiency(
+                payload, anchor, slot_count, time_frame_base, current_slot
+            )
+        return contingent
 
     return _parse_profile(
         payload, anchor, slot_count, time_frame_base, current_slot, valid_until
@@ -249,6 +265,54 @@ def _parse_contingent(payload, slot_count, time_frame_base, current_slot, valid_
     return PushedContingent(
         total_wh=total, deadline_slot=deadline_slot, valid_until=valid_until
     )
+
+
+def _parse_efficiency(payload, anchor, slot_count, time_frame_base, current_slot):
+    """
+    A pushed efficiency series, laid onto the slots like a profile would be.
+
+    An efficiency is a rate, not an amount, so resampling repeats it into finer slots
+    and averages it into coarser ones rather than splitting or summing. Slots the
+    series does not reach count as 1.0 - the sender said nothing about them.
+    """
+    raw = payload["efficiency"]
+    if not isinstance(raw, (list, tuple)) or not raw:
+        raise InjectionError("'efficiency' must be a non-empty array")
+    if len(raw) > _MAX_SERIES_LENGTH:
+        raise InjectionError(
+            f"'efficiency' has {len(raw)} entries - at most {_MAX_SERIES_LENGTH} accepted"
+        )
+    numbers = [_as_number(v, f"efficiency[{i}]") for i, v in enumerate(raw)]
+    for index, value in enumerate(numbers):
+        if not 0.0 < value <= 1.0:
+            raise InjectionError(
+                f"'efficiency[{index}]' must be above 0 and at most 1, got {value}"
+            )
+    source_base = _resolve_resolution(payload, len(numbers))
+    if source_base > time_frame_base:
+        if source_base % time_frame_base:
+            raise InjectionError(
+                f"cannot split {source_base}s slots into {time_frame_base}s slots"
+            )
+        factor = source_base // time_frame_base
+        numbers = [value for value in numbers for _ in range(factor)]
+    elif source_base < time_frame_base:
+        if time_frame_base % source_base:
+            raise InjectionError(
+                f"cannot combine {source_base}s slots into {time_frame_base}s slots"
+            )
+        factor = time_frame_base // source_base
+        numbers = [
+            sum(numbers[i:i + factor]) / len(numbers[i:i + factor])
+            for i in range(0, len(numbers), factor)
+        ]
+    start = _resolve_start_slot(payload, anchor, current_slot, time_frame_base)
+    series = [1.0] * slot_count
+    for index, value in enumerate(numbers):
+        target = start + index
+        if 0 <= target < slot_count:
+            series[target] = value
+    return series
 
 
 def _parse_profile(payload, anchor, slot_count, time_frame_base, current_slot, valid_until):
@@ -351,45 +415,38 @@ def profile_from_entries(entries, resolution_seconds, anchor, slot_count,
     if not entries:
         raise InjectionError("the source returned no values")
 
-    placed = [0.0] * slot_count
-    horizon_seconds = slot_count * time_frame_base
-    dropped = 0
-
+    declared_span = timedelta(seconds=resolution_seconds)
+    spanned = []
     for index, entry in enumerate(entries):
         start = entry.get("start")
         if start is None:
             raise InjectionError(f"entry {index} has no 'start'")
-        value = _as_number(entry.get("value"), f"entries[{index}].value")
-
-        begin = (start - anchor).total_seconds()
-        end_stamp = entry.get("end")
-        finish = (
-            (end_stamp - anchor).total_seconds() if end_stamp is not None
-            else begin + resolution_seconds
+        end = entry.get("end")
+        spanned.append(
+            {
+                "start": start,
+                "end": end if end is not None else start + declared_span,
+                "value": entry.get("value"),
+            }
         )
-        span = finish - begin
-        if span <= 0:
-            raise InjectionError(
-                f"entry {index} ends at or before it starts - check the source's "
-                "timestamps"
-            )
 
-        if finish <= 0 or begin >= horizon_seconds:
-            dropped += 1
-            continue
+    try:
+        placement = place_on_grid(
+            spanned, anchor, slot_count, time_frame_base, KIND_EXTENSIVE
+        )
+    except TimeseriesGridError as exc:
+        raise InjectionError(str(exc)) from exc
 
-        _spread(placed, value, begin, finish, span, time_frame_base, slot_count)
-
-    if dropped:
+    if placement.dropped:
         # The same accounting a push gets. A source publishing yesterday as well as
         # today is normal and its past entries are meant to fall away - but so is a
         # source stuck a day behind, and only the count tells those apart.
         logger.info(
             "[LOADS] %d of %d pulled entries fall outside the %d-slot horizon and were "
-            "ignored", dropped, len(entries), slot_count,
+            "ignored", placement.dropped, len(entries), slot_count,
         )
 
-    for value in placed:
+    for value in placement.values:
         if abs(value) > MAX_SLOT_WH:
             raise InjectionError(
                 f"a slot value of {value:.0f} Wh is outside the plausible range "
@@ -397,30 +454,11 @@ def profile_from_entries(entries, resolution_seconds, anchor, slot_count,
             )
 
     return PushedProfile(
-        slots_wh=placed,
+        slots_wh=placement.values,
         valid_until=valid_until,
         source_resolution_s=int(resolution_seconds),
         source_length=len(entries),
     )
-
-
-def _spread(placed, value, begin, finish, span, time_frame_base, slot_count):
-    """
-    Add one entry's energy to every slot its span touches, weighted by overlap.
-
-    Splitting by overlap rather than by slot index is what keeps a source whose
-    timestamps do not line up with the slot boundaries from silently losing energy at
-    each edge.
-    """
-    first = max(0, int(begin // time_frame_base))
-    last = min(slot_count - 1, int((finish - 1e-9) // time_frame_base))
-
-    for slot in range(first, last + 1):
-        slot_begin = slot * time_frame_base
-        slot_end = slot_begin + time_frame_base
-        overlap = min(finish, slot_end) - max(begin, slot_begin)
-        if overlap > 0:
-            placed[slot] += value * (overlap / span)
 
 
 def describe(profile, time_frame_base):

@@ -18,6 +18,12 @@ Example:
 
 import logging
 from datetime import datetime, timedelta
+
+try:  # running from src/ — src/ is on sys.path
+    from timeseries_grid import local_midnight
+except ImportError:  # imported as src.interfaces (tests)
+    from ..timeseries_grid import local_midnight
+
 from .optimization_backends.optimization_backend_eos import EOSBackend
 from .optimization_backends.optimization_backend_evopt import EVOptBackend
 from .optimization_backends.optimization_backend_local_evopt import (
@@ -99,6 +105,12 @@ class OptimizationInterface:
                 terminal_soc_value=_terminal_soc_value,
                 max_grid_import_w=_max_imp,
                 max_grid_export_w=_max_exp,
+                plan_stability_weight=config.get(
+                    "local_evopt_plan_stability_weight", 0.25
+                ),
+                plan_stability_scope=config.get(
+                    "local_evopt_plan_stability_scope", "managed_loads"
+                ),
             )
             self.backend_type = "local_evopt"
             logger.info(
@@ -148,6 +160,11 @@ class OptimizationInterface:
                 "dyn_override_active": False,
                 "error": 0,
                 "hour": -1,
+                "slot": -1,
+                # None until the first optimization response; the control loop
+                # reads that as "still starting up" and stays quiet.
+                "valid_from": None,
+                "valid_until": None,
             },
             {
                 "ac_charge_demand": 0,
@@ -156,6 +173,11 @@ class OptimizationInterface:
                 "dyn_override_active": False,
                 "error": 0,
                 "hour": -1,
+                "slot": -1,
+                # None until the first optimization response; the control loop
+                # reads that as "still starting up" and stays quiet.
+                "valid_from": None,
+                "valid_until": None,
             },
         ]
 
@@ -170,8 +192,41 @@ class OptimizationInterface:
         """
         return bool(getattr(self.backend, "schedules_managed_loads", False))
 
+    @property
+    def places_home_appliance(self):
+        """
+        Whether the backend places the Additional Load and reports where.
+
+        Read through to the backend for the same reason as above. Defaults to False -
+        the conservative answer, because a backend that does not place it and is
+        assumed to leaves the appliance subtracted from the household profile with
+        nothing adding it back, and the energy simply disappears.
+        """
+        return bool(getattr(self.backend, "places_home_appliance", False))
+
+    @property
+    def plans_charging_curve(self):
+        """
+        Whether the backend plans with the battery's charging curve slot by slot.
+
+        Only the in-process solver can: EOS and EVopt take one charge limit for the
+        whole horizon, so they are sent the fixed maximum instead.
+        """
+        return bool(getattr(self.backend, "plans_charging_curve", False))
+
+    def set_scheduler_interval(self, seconds):
+        """
+        Tell the backend how often it is run.
+
+        Only the in-process solver uses it: it caps its solve time at a share of the
+        interval, so a plan arrives before the next run is due. The external backends
+        are bounded by the request timeout alone.
+        """
+        if hasattr(self.backend, "scheduler_interval"):
+            self.backend.scheduler_interval = seconds
+
     def optimize(self, eos_request, timeout=None, managed_loads=None,
-                 managed_load_budget_w=0.0):
+                 managed_load_budget_w=0.0, charge_power_limit=None):
         """
         Main entry point for optimization.
         Accepts EOS-format request, returns EOS-format response.
@@ -182,17 +237,21 @@ class OptimizationInterface:
         inside it because that dict is posted verbatim to an EOS server, which
         validates what it is sent. *managed_load_budget_w* travels the same way: it
         belongs to the installation rather than to any one load.
+
+        *charge_power_limit* is the charging curve (``soc_percent -> W``) and reaches
+        only a backend that plans with it; the others get the fixed limit inside the
+        request.
         """
         if timeout is None:
             timeout = self.timeout
         self.last_eos_request = eos_request  # Store for dynamic override logic
+        extra = {}
         if managed_loads is not None and self.schedules_managed_loads:
-            eos_response, avg_runtime = self.backend.optimize(
-                eos_request, timeout, managed_loads=managed_loads,
-                managed_load_budget_w=managed_load_budget_w,
-            )
-        else:
-            eos_response, avg_runtime = self.backend.optimize(eos_request, timeout)
+            extra["managed_loads"] = managed_loads
+            extra["managed_load_budget_w"] = managed_load_budget_w
+        if charge_power_limit is not None and self.plans_charging_curve:
+            extra["charge_power_limit"] = charge_power_limit
+        eos_response, avg_runtime = self.backend.optimize(eos_request, timeout, **extra)
         return eos_response, avg_runtime
 
     def examine_response_to_control_data(self, optimized_response_in):
@@ -256,17 +315,18 @@ class OptimizationInterface:
         #     )
 
         now = datetime.now(self.time_zone)
-        # Calculate the current step index based on time_frame_base (in seconds)
-        steps_per_hour = 3600 // self.time_frame_base
-        current_step = now.hour * steps_per_hour + now.minute // (
-            self.time_frame_base // 60
-        )
-        # Calculate the datetime for the current step: today midnight
-        #  + step number * time_frame_base (in seconds)
-        today_midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
-        current_step_time = today_midnight + timedelta(
-            seconds=current_step * self.time_frame_base
-        )
+        # The current step counts absolute time since true local midnight: the
+        # arrays it indexes are midnight-anchored, and the wall clock sits one
+        # slot off against them for ~21 hours after each DST transition.
+        today_midnight = local_midnight(self.time_zone, now)
+        current_step = int(
+            (now - today_midnight).total_seconds()
+        ) // self.time_frame_base
+        # astimezone() re-normalizes the pytz offset: midnight + 16 h on the
+        # 25-hour day is 15:00 CET, not a 16:00 stamped with the stale offset.
+        current_step_time = (
+            today_midnight + timedelta(seconds=current_step * self.time_frame_base)
+        ).astimezone(self.time_zone)
 
         next_step = (
             current_step + 1
@@ -274,6 +334,9 @@ class OptimizationInterface:
             < len(optimized_response_in.get("discharge_allowed", [])) - 1
             else 0
         )
+        # next_step indexes the 48-hour array, so on a normal day it never
+        # wraps - current_step only reaches 23 (or 95). The wrap exists for the
+        # very last slot of the horizon, where there is no successor.
 
         ac_charge_demand_relative = None
         dc_charge_demand_relative = None
@@ -413,12 +476,21 @@ class OptimizationInterface:
             self.last_control_data[0]["discharge_allowed"] = discharge_allowed
             # Store the dynamic override state for later use (e.g., in web UI)
             self.last_control_data[0]["dyn_override_active"] = dyn_override_active
+
+            # The control loop switches to entry 1 at the slot boundary, which can
+            # be minutes before the next run refreshes entry 0. Carry the override
+            # into it, or the plain optimizer value reaches the inverter meanwhile.
+            next_override_active = next_step < len(
+                dyn_override_allowed_array
+            ) and bool(dyn_override_allowed_array[next_step])
+            if next_override_active:
+                self.last_control_data[1]["discharge_allowed"] = True
+            self.last_control_data[1]["dyn_override_active"] = next_override_active
             # Store the array of override states for all slots
             self.last_control_data[0][
                 "dyn_override_allowed_array"
             ] = dyn_override_allowed_array
 
-        current_hour = datetime.now(self.time_zone).hour
         if (
             "start_solution" in optimized_response_in
             and len(optimized_response_in["start_solution"]) > 1
@@ -435,17 +507,46 @@ class OptimizationInterface:
 
         self.last_control_data[0]["error"] = int(response_error)
         self.last_control_data[1]["error"] = int(response_error)
-        self.last_control_data[0]["hour"] = current_hour
-        self.last_control_data[1]["hour"] = current_hour + 1 if current_hour < 23 else 0
+        # The slot label is what the fast control loop matches against; "hour"
+        # stays as a wall-clock mirror for anything external still reading it.
+        next_step_time = (
+            today_midnight + timedelta(seconds=next_step * self.time_frame_base)
+        ).astimezone(self.time_zone)
+        self.last_control_data[0]["slot"] = current_step
+        self.last_control_data[1]["slot"] = next_step
+        self.last_control_data[0]["hour"] = current_step_time.hour
+        self.last_control_data[1]["hour"] = next_step_time.hour
+        # The instants these two entries actually describe. The fast control
+        # loop matches on these, not on the slot label.
+        #
+        # A slot number is only meaningful against the midnight it was counted
+        # from. An optimization at 23:40 labels its two entries 23 and 24; at
+        # 00:00 the loop recounts against the NEW midnight and gets 0, which
+        # matches neither - so it took the skip branch and logged a warning
+        # once a second until the next optimization run. Entry 1 held exactly
+        # the right data all along: slot 24 of yesterday's array IS 00:00
+        # today, and as an absolute instant it says so.
+        self.last_control_data[0]["valid_from"] = current_step_time
+        self.last_control_data[1]["valid_from"] = next_step_time
+        self.last_control_data[0]["valid_until"] = current_step_time + timedelta(
+            seconds=self.time_frame_base
+        )
+        self.last_control_data[1]["valid_until"] = next_step_time + timedelta(
+            seconds=self.time_frame_base
+        )
 
         if "washingstart" in optimized_response_in:
             self.home_appliance_start_hour = optimized_response_in["washingstart"]
+            # washingstart indexes the hourly midnight-anchored arrays, so it is
+            # compared against the absolute hour slot, not the wall clock.
+            current_hour_slot = int((now - today_midnight).total_seconds()) // 3600
             self.home_appliance_released = (
-                self.home_appliance_start_hour == current_hour
+                self.home_appliance_start_hour == current_hour_slot
             )
             logger.debug(
-                "[OPTIMIZATION] Home appliance - current hour %s:00 - start hour %s - is Released: %s",
-                current_hour,
+                "[OPTIMIZATION] Home appliance - current hour slot %s - start slot %s"
+                " - is Released: %s",
+                current_hour_slot,
                 self.home_appliance_start_hour,
                 self.home_appliance_released,
             )
@@ -547,6 +648,21 @@ class OptimizationInterface:
                 next_quarter.strftime("%H:%M:%S"),
             )
 
+        # Skip a quarter that is too close to reach. This must happen before the
+        # gap-fill check: otherwise a run finishing a few seconds before a
+        # boundary fails the gap-fill check against the near quarter, is then
+        # moved to the following one, and no run happens for a full slot.
+        absolute_min_seconds = max(avg_runtime * 0.5, 30)
+        if (
+            quarter_aligned_start - current_time
+        ).total_seconds() < absolute_min_seconds:
+            next_quarter += timedelta(minutes=15)
+            quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
+            logger.debug(
+                "[OPTIMIZATION] Quarter too close, moved to next: %s",
+                next_quarter.strftime("%H:%M:%S"),
+            )
+
         time_until_quarter_start = (
             quarter_aligned_start - current_time
         ).total_seconds()
@@ -575,15 +691,6 @@ class OptimizationInterface:
             return normal_next_start
 
         # Otherwise, use quarter-aligned timing
-        absolute_min_seconds = max(avg_runtime * 0.5, 30)
-        if time_until_quarter_start < absolute_min_seconds:
-            next_quarter += timedelta(minutes=15)
-            quarter_aligned_start = next_quarter - timedelta(seconds=avg_runtime)
-            logger.debug(
-                "[OPTIMIZATION] Quarter too close, moved to next: %s",
-                next_quarter.strftime("%H:%M:%S"),
-            )
-
         logger.info(
             "[OPTIMIZATION] Quarter-hour aligned run: start %s, finish at %s",
             quarter_aligned_start.strftime("%H:%M:%S"),

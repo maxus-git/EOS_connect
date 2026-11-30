@@ -53,7 +53,7 @@
 
                     <h3 id="startup-sequence">Startup sequence</h3>
                     <p>Everything below happens at module level in <code>src/eos_connect.py</code>, in this
-                        order, before the web server binds.</p>
+                        order. The socket is bound third, before anything that can block.</p>
                     <ol>
                         <li><strong>Bootstrap config.</strong> <code>ConfigManager</code>
                             (<code>src/config.py</code>) reads the three keys in <code>src/config.yaml</code>
@@ -67,15 +67,58 @@
                             value the user set in the web UI into the config dict. Everything constructed after
                             this point therefore receives authoritative values &mdash; there is no post-init
                             re-sync step.</li>
+                        <li><strong>Bind and serve.</strong>
+                            <code>PortInterface.create_web_server_with_port_check()</code> binds
+                            <code>0.0.0.0</code> on the configured port (default 8081), and waitress serves
+                            it from a daemon thread. What it serves is a <code>BootGate</code> &mdash; see
+                            <a href="#boot-server">The boot server</a>.</li>
                         <li><strong>Build the interfaces</strong> through
-                            <code>InterfaceFactory</code>, in dependency order.</li>
+                            <code>InterfaceFactory</code>, in dependency order. Each one marks its step on
+                            <code>BOOT</code> (<code>src/boot_state.py</code>) as it goes, which is what
+                            <code>/api/boot/status</code> serves.</li>
                         <li><strong>Start the scheduler.</strong> <code>OptimizationScheduler</code> spawns
                             its three daemon threads.</li>
-                        <li><strong>Serve.</strong>
-                            <code>PortInterface.create_web_server_with_port_check()</code> binds
-                            <code>0.0.0.0</code> on the configured port (default 8081) and hands Flask to
-                            waitress.</li>
+                        <li><strong>Hand over.</strong> Once the last <code>@app.route</code> has run,
+                            <code>boot_gate.target</code> is set to the real Flask app and
+                            <code>BOOT.set_ready()</code> is called. The main thread then waits on
+                            <code>shutdown_event</code>.</li>
                     </ol>
+
+                    <h3 id="boot-server">The boot server</h3>
+                    <p>The interfaces above reach the network: an unreachable MQTT broker costs a TCP
+                        timeout, a large recorder costs the load-profile build, and there is a fixed
+                        settle sleep. Binding after all of that meant 15&ndash;45&nbsp;s of
+                        <em>connection refused</em>, and a start that died on a bad setting took the
+                        configuration UI with it (issues #349, #310, #83).</p>
+                    <p>The real Flask app cannot simply answer earlier. Flask bars route registration
+                        once an app has served a request (<code>_check_setup_finished</code>), so a page
+                        load arriving mid-startup would turn the next <code>@app.route</code> into an
+                        <code>AssertionError</code>. Instead <code>src/boot_server.py</code> builds a
+                        second, complete app and puts a gate in front:</p>
+                    <ul>
+                        <li><code>BootGate</code> is the WSGI callable waitress is given. While
+                            <code>target</code> is <code>None</code> it serves the boot app; afterwards it
+                            serves the real one. The socket, the thread and the port never change, so
+                            there is no hand-over window.</li>
+                        <li>The boot app serves the same <code>index.html</code>, JavaScript and CSS as
+                            the real one &mdash; shared from <code>src/web_routes.py</code> &mdash; plus
+                            the log routes, <code>/api/boot/status</code>, and
+                            <strong><code>config_bp</code> and <code>backup_bp</code></strong>. That last
+                            part is the point: the settings API answers throughout startup and in rescue
+                            mode. The same blueprint objects are registered on both apps, which Flask
+                            allows.</li>
+                        <li>Dashboard endpoints get the <code>{"status": "starting up"}</code> placeholder
+                            the frontend already renders. Unknown URLs still 404, so the two apps agree
+                            on what exists.</li>
+                    </ul>
+                    <p>When a <code>critical=True</code> interface fails, the factory no longer re-raises.
+                        It records the failure on <code>BOOT.set_fatal()</code> and returns
+                        <code>None</code>; <code>eos_connect.py</code> checks <code>BOOT.fatal</code> once,
+                        after the four required interfaces, and enters <strong>rescue mode</strong>: the
+                        rest of the module is abandoned, the gate is never handed over, and the boot app
+                        keeps serving the settings. The module-level sequence is dropped rather than
+                        nursed along with stand-in objects, because half of what follows reads from the
+                        interface that just failed.</p>
 
                     <p>Only four environment variables are read, and all four are bootstrap-only
                         (<code>src/config.py:205-212</code>). Everything else lives in the database.</p>
@@ -115,13 +158,74 @@
                         </table>
                     </div>
 
+                    <h3 id="restarting-in-place">Restarting in place</h3>
+                    <p><code>src/restart.py</code> holds the request, bounds the teardown and replaces
+                        the process. It owns no teardown sequence of its own &mdash;
+                        <code>_shutdown_all()</code> in eos_connect.py is the one every exit path uses,
+                        and a second list here would be a second place to forget a component.</p>
+                    <p><strong>Why <code>os.execv</code> and not exit-and-be-restarted.</strong> The
+                        obvious approach fails on two of the three supported run modes:</p>
+                    <div class="scroll-x">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Run mode</th>
+                                    <th>PID 1</th>
+                                    <th>On process exit</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><code>docker compose</code></td>
+                                    <td>python</td>
+                                    <td><code>restart: unless-stopped</code> brings it back</td>
+                                </tr>
+                                <tr>
+                                    <td><code>docker run</code></td>
+                                    <td>python</td>
+                                    <td><strong>stays dead</strong> &mdash; documented without a
+                                        <code>--restart</code> flag</td>
+                                </tr>
+                                <tr>
+                                    <td>HA add-on</td>
+                                    <td>s6-overlay <code>/init</code></td>
+                                    <td><strong>stays dead</strong> &mdash; s6 tears the container down,
+                                        and no add-on manifest declares <code>watchdog:</code></td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <p>Calling the Supervisor API instead was ruled out for the same reason it would not
+                        help: it does nothing for Docker, <code>SUPERVISOR_TOKEN</code> is never read, and
+                        the add-on manifests grant neither <code>hassio_api</code> nor
+                        <code>hassio_role</code> &mdash; that would be a change in a second repository.
+                        <code>execv</code> replaces the process image, so the PID does not change, the
+                        container never exits and s6 never sees a service stop. One mechanism, identical
+                        everywhere.</p>
+                    <p>Two details carry it:</p>
+                    <ul>
+                        <li><strong>The command line is frozen at import</strong>
+                            (<code>_frozen_argv()</code>), before anything can <code>chdir</code>. The
+                            repository Dockerfile starts the app with a <em>relative</em> path, and
+                            <code>sys.argv[1]</code> may be a config directory the user passed.
+                            <code>sys.executable</code> covers <code>python</code> and the add-on's
+                            <code>/opt/venv/bin/python</code> alike.</li>
+                        <li><strong>The teardown has a deadline</strong> (10&nbsp;s).
+                            <code>optimization_scheduler.shutdown()</code> joins without one, and a run
+                            blocked on its backend can hold that for the full three-minute timeout.
+                            Cutting it short leaks nothing: <code>execv</code> replaces the whole process
+                            image and every thread goes with it.</li>
+                    </ul>
+
                     <h3 id="interface-factory">The interface factory</h3>
                     <p><code>src/interface_factory.py</code> exposes ten <code>create_*</code> methods, one per
                         interface. Each delegates to the private <code>_create_interface()</code>, which
                         catches whatever the constructor raises, registers it through
-                        <code>StartupValidator.add_error()</code>, and then either re-raises (when
-                        <code>critical=True</code>) or returns <code>None</code> so the caller can substitute a
-                        degraded stand-in.</p>
+                        <code>StartupValidator.add_error()</code>, marks the matching boot step failed,
+                        and returns <code>None</code> so the caller can substitute a degraded stand-in.
+                        <strong>It never re-raises.</strong> A <code>critical=True</code> failure
+                        additionally calls <code>BOOT.set_fatal()</code>, which is what puts the
+                        application into rescue mode rather than ending the process.</p>
                     <p><code>StartupValidator</code> (<code>src/startup_validator.py</code>, 58 lines) keeps no
                         state of its own. It formats one log line onto the <code>__main__</code> logger, with
                         <code>| Config: #section</code> and <code>| ACTION REQUIRED</code> markers appended.
@@ -148,7 +252,7 @@ battery_interface = factory.create_battery_interface(
     time_zone,          # time_zone: tzinfo
     base_control,       # base_control: BaseControl
     request_timeout=10,
-    critical=True,      # halt startup on failure
+    critical=True,      # a failure here is fatal: rescue mode, not a degraded run
 )</code></pre>
                     </div>
                     <p>Note the import paths. <code>_import_and_create()</code> imports
@@ -205,6 +309,22 @@ battery_interface = factory.create_battery_interface(
                         <li><code>evopt</code> &mdash; an external EVopt instance.</li>
                         <li><code>eos_server</code> &mdash; an external Akkudoktor EOS server.</li>
                     </ul>
+                    <p>The response contract fixes one unit the backends disagree on: <code>ac_charge</code> times
+                        <code>max_charge_power_w</code> is the slot's AC charge energy in Wh, as the EVopt backends
+                        answer. EOS answers with a fraction of the charge power, so
+                        <code>EOSGeneticPath._normalize</code> scales it by <code>time_frame_base / 3600</code>. The
+                        chart and the control loop (<code>BaseControl.set_current_ac_charge_demand</code>) both read
+                        the energy.</p>
+                    <p>The battery's charging curve reaches only <code>local_evopt</code>. The request carries
+                        the fixed <code>max_charge_power_w</code> for every backend, because EOS and EVopt take one
+                        limit for the whole horizon and also use it to cap discharging. The MILP cannot evaluate
+                        the curve either &mdash; the SOC is one of its unknowns &mdash; so
+                        <code>LocalEVOptBackend</code> applies it around the solver: each run gets a charge limit
+                        per slot (<code>BatteryConfig.c_max_series</code>), lowered to the curve at the SOC the
+                        previous run planned for the start of that slot, until no limit changes or
+                        <code>CHARGE_CURVE_MAX_RUNS</code> is reached. Limits only come down; replaced outright
+                        they never settle, because the plan has many equally cheap ways to place its
+                        charging.</p>
                     <p>Inverter support works the same way: <code>inverters/inverter_factory.py</code> maps
                         <code>inverter.type</code> onto a class, and every class implements the abstract
                         contract in <code>src/interfaces/base_inverter.py</code>. Adding hardware means adding a
@@ -216,7 +336,7 @@ battery_interface = factory.create_battery_interface(
                     <h2 id="config-schema"><i class="fas fa-table-list" aria-hidden="true"></i> The config
                         schema</h2>
                     <p><strong><code>src/config_web/schema.py</code> is the single point of truth for every
-                            configuration field.</strong> It holds 127 <code>FieldDef</code> entries across 12
+                            configuration field.</strong> It holds 202 <code>FieldDef</code> entries across 13
                         sections. The web UI, the REST API, the migration logic and this documentation site all
                         read from it. There is no second place to register a setting.</p>
 
@@ -254,7 +374,7 @@ battery_interface = factory.create_battery_interface(
                                 <tr>
                                     <td><code>help_url</code></td>
                                     <td><code>config-battery.html#battery-price</code> &mdash; a page under
-                                        <code>user-guide/</code> and a fragment. All 173 fields have one.</td>
+                                        <code>user-guide/</code> and a fragment. All 202 fields have one.</td>
                                 </tr>
                                 <tr>
                                     <td><code>validation</code>, <code>depends_on</code></td>
@@ -263,7 +383,7 @@ battery_interface = factory.create_battery_interface(
                                 </tr>
                                 <tr>
                                     <td><code>hot_reload</code></td>
-                                    <td>True for 87 fields. Requires matching logic in
+                                    <td>True for 102 fields. Requires matching logic in
                                         <code>src/config_web/hot_reload.py</code>, which pushes the new value
                                         into the running interface instead of asking for a restart.</td>
                                 </tr>
@@ -295,7 +415,7 @@ battery_interface = factory.create_battery_interface(
                     </ol>
                     <div class="scroll-x">
                         <pre><code>python scripts/export_config_schema.py
-# Exported 173 fields and 6 managed-load presets to docs/assets/data/config_schema.json</code></pre>
+# Exported 202 fields and 7 managed-load presets to docs/assets/data/config_schema.json</code></pre>
                     </div>
                     <p>Nothing regenerates that JSON automatically, so the export is a manual step &mdash; but
                         it is a guarded one.
@@ -394,9 +514,10 @@ python src/eos_connect.py</code></pre>
                     </div>
 
                     <h3 id="dev-deps">What is and is not in requirements-dev.txt</h3>
-                    <p>It is four lines: <code>pytest&gt;=8.0</code>, <code>pylint&gt;=3.0</code>,
-                        <code>black&gt;=24.0</code>, <code>playwright&gt;=1.40</code>. Two of the comments
-                        around them matter more than the pins.</p>
+                    <p>It is five lines: <code>pytest&gt;=8.0</code>, <code>pytest-xdist&gt;=3.5</code>,
+                        <code>pylint&gt;=3.0</code>, <code>black&gt;=24.0</code>,
+                        <code>playwright&gt;=1.40</code>. Two of the comments around them matter more
+                        than the pins.</p>
                     <div class="alert alert-warning">
                         <p><strong>Install <code>playwright</code>, not <code>pytest-playwright</code>.</strong>
                             The plugin drags in <code>pytest-base-url</code>, whose session-scoped
@@ -433,79 +554,112 @@ python src/eos_connect.py</code></pre>
 
                     <h3 id="running-tests">Running the suite</h3>
                     <div class="scroll-x">
-                        <pre><code>python -m pytest                    # everything, 1772 tests
+                        <pre><code>python -m pytest                    # the fast lane, everything but the browser
+python -m pytest -m browser         # only the browser tests
+python -m pytest -m ""              # the whole suite
 python -m pytest tests/config_web   # one directory
 python -m pytest -k battery_price   # by name
-python -m pytest -v tests/          # what CI runs</code></pre>
+python -m pytest -m "" -n auto      # the whole suite, in parallel</code></pre>
                     </div>
-                    <p>Both <code>pytest</code> and <code>python -m pytest</code> work, from the repository
-                        root, because <code>pytest.ini</code> is short and does exactly two things:</p>
+
+                    <h3 id="test-lanes">Why the default run is not everything</h3>
+                    <p>The browser tests drive a real Chromium and account for roughly nine tenths of
+                        the wall clock; everything else finishes in seconds. How many of each there
+                        are at the moment: <code>pytest --collect-only -q</code>, with
+                        <code>-m browser</code> or <code>-m ""</code> for the other two lanes.
+                        Running them together meant every change paid for the browser, so they are marked
+                        <code>browser</code> and excluded by default:</p>
                     <div class="scroll-x">
                         <pre><code>[pytest]
 pythonpath = .
-testpaths = tests</code></pre>
+testpaths = tests
+addopts = -m "not browser"</code></pre>
                     </div>
-                    <p>Tests import as <code>src.config_web...</code> and <code>tests.config_web...</code>,
-                        which only resolves with the repository root on <code>sys.path</code>. Bare
-                        <code>pytest tests/</code> does not put it there on its own; <code>pythonpath = .</code>
-                        does.</p>
+                    <p>A <code>-m</code> on the command line replaces the one in <code>addopts</code>, which
+                        is what makes <code>-m browser</code> and <code>-m ""</code> above work. CI never
+                        relies on the default: every job passes <code>-m</code> explicitly, so no job can
+                        silently run the wrong half.</p>
+                    <p>The marker is applied by path in <code>tests/conftest.py</code> &mdash;
+                        <code>tests/web/</code> and <code>tests/docs/test_docs_rendering.py</code> &mdash;
+                        not by which fixtures a test asks for. That looks like the tidier rule but is wrong:
+                        <code>tests/docs/test_docs_integrity.py</code> parametrises over an argument called
+                        <code>page</code> that is a <code>pathlib.Path</code>, and parametrised arguments are
+                        indistinguishable from fixtures in a signature. It would have exiled 136 static
+                        tests that run in 0.06s to the browser job.
+                        <code>tests/test_staging_markers.py</code> fails if a browser test appears outside
+                        those paths, or if one of them is renamed out from under the marker.</p>
+                    <p>In a browser-only run one Chromium serves the whole session instead of being
+                        relaunched per test, which is most of why those jobs are bearable &mdash; measured at
+                        304&nbsp;ms per test launching each time against 44&nbsp;ms reusing it. It is only
+                        safe when nothing in the process calls <code>asyncio.run()</code>: an open
+                        <code>sync_playwright()</code> holds an event loop, and
+                        <code>src/interfaces/pv_interface.py</code> calls <code>asyncio.run()</code>, which
+                        refuses to run inside one. So the fixture scope is chosen per run by
+                        <code>browser_scope</code> in <code>tests/conftest.py</code>; a full
+                        <code>-m ""</code> run quietly falls back to one browser per test.</p>
+                    <p>Both <code>pytest</code> and <code>python -m pytest</code> work, from the repository
+                        root. Tests import as <code>src.config_web...</code> and
+                        <code>tests.config_web...</code>, which only resolves with the repository root on
+                        <code>sys.path</code>. Bare <code>pytest tests/</code> does not put it there on its
+                        own; <code>pythonpath = .</code> does.</p>
 
                     <h3 id="test-layout">Layout</h3>
-                    <p><code>tests/</code> mirrors <code>src/</code>. 73 <code>test_*.py</code> files,
-                        1772 collected tests.</p>
+                    <p><code>tests/</code> mirrors <code>src/</code>. What each directory is for &mdash;
+                        <code>pytest --collect-only -q -m ""</code> says how much is in them:</p>
                     <div class="scroll-x">
                         <table>
                             <thead>
                                 <tr>
                                     <th>Directory</th>
-                                    <th>Files</th>
                                     <th>Covers</th>
                                 </tr>
                             </thead>
                             <tbody>
                                 <tr>
                                     <td><code>tests/</code></td>
-                                    <td>6</td>
                                     <td>Cross-cutting behaviour: control states, fresh-install startup,
                                         degraded interface creation, SSL handling.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/config_web/</code></td>
-                                    <td>17</td>
                                     <td>Store, schema, REST API, migration, merger, hot reload, backup, the
                                         schema export guard.</td>
                                 </tr>
                                 <tr>
+                                    <td><code>tests/docs/</code></td>
+                                    <td>The published site: anchors, <code>help_url</code> targets, the
+                                        version badge, editing artefacts.</td>
+                                </tr>
+                                <tr>
                                     <td><code>tests/interfaces/</code></td>
-                                    <td>23</td>
                                     <td>Load, battery, PV, EVCC, MQTT, autoscaler, normalizer, update
                                         checker.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/interfaces/inverters/</code></td>
-                                    <td>7</td>
                                     <td>Every inverter implementation against the shared contract.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/interfaces/optimization_backends/</code></td>
-                                    <td>4</td>
                                     <td>The three backends plus the local MILP model.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/interfaces/price/</code></td>
-                                    <td>10</td>
                                     <td>Split further into <code>sources/</code>, <code>battery/</code>,
                                         <code>feedin/</code> and <code>scenarios/</code>.</td>
                                 </tr>
                                 <tr>
+                                    <td><code>tests/loads/</code></td>
+                                    <td>Managed loads: the models, the release gate, calibration, the
+                                        handover to the optimizer.</td>
+                                </tr>
+                                <tr>
                                     <td><code>tests/persistence/</code></td>
-                                    <td>1</td>
                                     <td><code>PvYieldStore</code> &mdash; the hourly yield history the
                                         autoscaler learns from.</td>
                                 </tr>
                                 <tr>
                                     <td><code>tests/web/</code></td>
-                                    <td>5</td>
                                     <td>Browser tests, see below.</td>
                                 </tr>
                             </tbody>
@@ -534,8 +688,9 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                     <div class="alert alert-warning">
                         <p>Without Playwright installed, <code>tests/web/</code> removes itself from collection
                             via <code>collect_ignore_glob</code> rather than failing. <strong>A green run does
-                                not prove the browser tests ran</strong> &mdash; check the count. Excluding
-                            <code>tests/web</code>, the suite is 1628 tests.</p>
+                                not prove the browser tests ran</strong> &mdash; check the count against
+                            <code>pytest --collect-only -q -m ""</code> on a machine that has
+                            Playwright.</p>
                     </div>
                     <p>Two harnesses live in that conftest. <code>server</code>/<code>page</code> open a
                         <em>configured</em> install &mdash; the store has been migrated from a real config, so
@@ -564,17 +719,17 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                                     <td><code>docker_feature.yml</code></td>
                                     <td>Push to any branch but <code>main</code>/<code>develop</code>; PRs to
                                         <code>develop</code></td>
-                                    <td>Full pytest with Chromium, then a Docker image as a PR artifact.</td>
+                                    <td>The staged suite (see below), then a Docker image as a PR artifact.</td>
                                 </tr>
                                 <tr>
                                     <td><code>docker_develop.yml</code></td>
                                     <td>Push to <code>develop</code></td>
-                                    <td>Full pytest with Chromium, then build and publish.</td>
+                                    <td>The full staged suite, then build and publish.</td>
                                 </tr>
                                 <tr>
                                     <td><code>docker_main.yml</code></td>
                                     <td>Push to <code>main</code></td>
-                                    <td>Full pytest with Chromium, then the release image.</td>
+                                    <td>The full staged suite, then the release image.</td>
                                 </tr>
                                 <tr>
                                     <td><code>pages.yml</code></td>
@@ -586,10 +741,32 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                             </tbody>
                         </table>
                     </div>
-                    <p>The three Docker workflows install Chromium with
-                        <code>python -m playwright install --with-deps chromium</code> before running
-                        <code>python -m pytest -v tests/</code>, so <code>tests/web/</code> genuinely runs in
-                        CI. A fifth workflow, <code>docker-image.yml</code>, is manual-dispatch only.</p>
+                    <p>All three Docker workflows call one reusable workflow,
+                        <code>tests.yml</code>, which splits the suite into three jobs that run in
+                        parallel: <code>fast</code> (<code>-m "not browser"</code>, and deliberately no
+                        Chromium install at all), <code>browser_web</code>
+                        (<code>tests/web -m browser -n auto</code>) and <code>browser_docs</code>
+                        (<code>tests/docs -m browser -n auto</code>). Both browser jobs install Chromium
+                        with <code>python -m playwright install --with-deps chromium</code>, so the UI
+                        genuinely runs in CI.</p>
+                    <p>On a push to a feature branch the browser jobs run only if the change could affect
+                        them &mdash; a <code>changes</code> job diffs against the base and looks for
+                        <code>src/web/</code>, <code>src/config_web/</code>, <code>src/loads/</code>,
+                        <code>src/persistence/</code>, <code>src/docs_links.py</code> or
+                        <code>tests/web/</code> for the first, and <code>docs/</code>,
+                        <code>tests/docs/</code>, <code>src/config_web/schema.py</code> or
+                        <code>scripts/export_config_schema.py</code> for the second. Pull requests and
+                        pushes to <code>develop</code> and <code>main</code> pass <code>full: true</code>
+                        and run everything regardless &mdash; those are the gates, and they are never
+                        narrowed. A sixth workflow, <code>docker-image.yml</code>, is manual-dispatch
+                        only.</p>
+                    <p>Every workflow declares its <code>GITHUB_TOKEN</code> permissions in a top-level
+                        <code>permissions:</code> block, because the repository default is write access. The
+                        default there is <code>contents: read</code>; only the jobs that publish to GHCR add
+                        <code>packages: write</code>, and <code>docker-image.yml</code> takes
+                        <code>contents: write</code> to create its release.
+                        <code>test_every_workflow_pins_its_token_permissions</code> fails on a workflow
+                        without the block.</p>
                 </div>
 
                 <div class="content-section">
@@ -722,9 +899,8 @@ scripts/install_playwright_deps_userspace.sh      # the alternative, without roo
                     <div class="alert alert-info">
                         <p><strong>Why the publish runs twice.</strong> The build number reaches
                             <code>src/version.py</code> only <em>after</em> the push that started the build,
-                            in the <code>[AUTO]</code> commit the image workflows push with
-                            <code>GITHUB_TOKEN</code> &mdash; and GitHub starts no workflow run from an event
-                            that token created. So the run that the docs push started reads the previous
+                            in the <code>[AUTO]</code> commit the image workflows push &mdash; and that commit
+                            carries <code>[skip ci]</code>, so GitHub starts no workflow run for it. So the run that the docs push started reads the previous
                             build number. <code>pages.yml</code> therefore also listens on
                             <code>workflow_run</code> for those two workflows finishing, and publishes again
                             with the version current. That trigger only fires for the copy of the file on the
@@ -803,6 +979,11 @@ docs: update MQTT topic table</code></pre>
                     </div>
                     <p>Do not edit <code>src/version.py</code>. Versions are bumped by automation and land as
                         <code>[AUTO] Update version to ...</code> commits.</p>
+                    <p>Only the maintainer merges into <code>main</code> and <code>develop</code>. A ruleset
+                        restricts updates to both branches, so collaborators with write access push their own
+                        branches and open pull requests, but cannot push or merge there. The version bump gets
+                        through with a deploy key that only workflows on <code>main</code> and
+                        <code>develop</code> can read.</p>
 
                     <h3 id="pr-checklist">What a pull request needs</h3>
                     <ul>
@@ -837,9 +1018,10 @@ docs: update MQTT topic table</code></pre>
 ├── src/
 │   ├── eos_connect.py             entry point: wiring, scheduler, Flask routes
 │   ├── config.py                  ConfigManager — yaml + options.json + env bootstrap
-│   ├── interface_factory.py       InterfaceFactory — 10 create_* methods
+│   ├── interface_factory.py       InterfaceFactory — 11 create_* methods
 │   ├── startup_validator.py       startup errors → the __main__ logger → /logs/alerts
 │   ├── log_handler.py             MemoryLogHandler — in-memory log and alert buffers
+│   ├── timeseries_grid.py         shared slot-grid placement (neutral layer: loads + interfaces)
 │   ├── constants.py
 │   ├── version.py                 generated, do not edit
 │   ├── config.yaml                bootstrap keys only
@@ -847,23 +1029,24 @@ docs: update MQTT topic table</code></pre>
 │   │
 │   ├── config_web/                settings: store, schema, API, migration, hot reload
 │   │   ├── __init__.py            ConfigWebModule — registers both blueprints
-│   │   ├── api.py                 config_bp — /api/config, 12 routes
+│   │   ├── api.py                 config_bp — /api/config, 15 routes
 │   │   ├── backup.py              backup_bp — /api/backup, 3 routes
 │   │   ├── entity_probe.py        "test this entity" probe for the UI
 │   │   ├── timeseries_probe.py    "test this URL" probe for the UI
 │   │   ├── hot_reload.py          applies live changes to running interfaces
 │   │   ├── merger.py              merges stored values into the config dict
 │   │   ├── migration.py           config.yaml / options.json → SQLite, one-time
-│   │   ├── schema.py              127 FieldDef entries + SECTION_META
+│   │   ├── schema.py              202 FieldDef entries + SECTION_META
 │   │   └── store.py               SQLite key/value store, WAL mode
 │   │
-│   ├── interfaces/                16 modules
+│   ├── interfaces/                22 modules
 │   │   ├── base_control.py            shared control state
 │   │   ├── base_inverter.py           abstract inverter contract
 │   │   ├── battery_interface.py
 │   │   ├── battery_price_handler.py   per-kWh cost of stored energy
 │   │   ├── evcc_interface.py
 │   │   ├── feed_in_price_interface.py
+│   │   ├── http_fetch.py              shared retry loop + bearer-request kwargs
 │   │   ├── load_interface.py
 │   │   ├── mqtt_interface.py
 │   │   ├── optimization_interface.py  backend selection
@@ -889,6 +1072,15 @@ docs: update MQTT topic table</code></pre>
 │   │       ├── optimization_backend_local_evopt.py
 │   │       └── local_evopt/optimizer.py    the built-in PuLP MILP model
 │   │
+│   ├── loads/                     managed loads: models, planning, release gate
+│   │   ├── manager.py             the cycle: demand, placement, handover
+│   │   ├── instance.py            one configured load and its state
+│   │   ├── planner.py             places contingents, reads the optimizer's plan
+│   │   ├── gate.py                the release signal the appliance sees
+│   │   ├── efficiency.py          per-slot COP / ambient weighting
+│   │   ├── injection.py           pushed profiles and contingents
+│   │   ├── presets.py             the appliance types and their starting values
+│   │   └── models/                8 modules — the heated store, external pushes
 │   ├── persistence/
 │   │   └── pv_yield_store.py      hourly PV yield history for the autoscaler
 │   ├── web/                       the application UI (not this site)
@@ -898,18 +1090,20 @@ docs: update MQTT topic table</code></pre>
 │   ├── json/                      request/response samples + test/ fixtures
 │   └── data/eos_connect.db        the settings and yield database
 │
-├── tests/                         73 test_*.py files, 1772 tests
+├── tests/                         mirrors src/, see Testing
 ├── docs/                          this documentation site
 │   ├── assets/data/config_schema.json    generated by the export script
 │   └── assets/js/                 site.js (nav, TOC, footer),
 │                                  config-reference.js (renders the schema)
 ├── scripts/
+│   ├── build_flow_diagram.py
 │   ├── export_config_schema.py
 │   ├── insert_data_to_db.py
-│   └── install_playwright_deps_userspace.sh
-├── .github/workflows/             pylint.yaml + 4 Docker image workflows
+│   ├── install_playwright_deps_userspace.sh
+│   └── timeseries_doctor.py       offline payload diagnosis, probe verdicts
+├── .github/workflows/             pylint, tests, pages + 4 Docker image builds
 ├── requirements.txt               14 runtime dependencies
-├── requirements-dev.txt           pytest, pylint, black, playwright
+├── requirements-dev.txt           pytest, pytest-xdist, pylint, black, playwright
 ├── pytest.ini
 ├── Dockerfile                     python:3.13-slim
 ├── docker-compose.yml

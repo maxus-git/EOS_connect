@@ -112,6 +112,11 @@
                         <code>ac_charge</code>, <code>dc_charge</code>, <code>discharge_allowed</code>,
                         <code>result</code>.</p>
 
+                    <p>Whatever the backend, <code>ac_charge</code> times <code>battery.max_charge_power_w</code>
+                        is the AC charge energy planned for that slot, in Wh. EOS itself answers with a fraction of
+                        the charge power, which EOS Connect rescales to the slot before the response is stored: on
+                        15-minute slots an EOS value of 1.0 is served as 0.25.</p>
+
                     <p>The one route most integrations need is the control snapshot:</p>
 
                     <pre><code>curl -s http://localhost:8081/json/current_controls.json | jq '.current_states'</code></pre>
@@ -453,6 +458,84 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                         <code>is_ha_addon</code> is <code>true</code>. Both routes are served with
                         <code>Cache-Control: no-store</code> and report
                         <code>"api_version": "0.0.1"</code>.</p>
+
+                    <h3 id="restart-api">Restart</h3>
+                    <p><code>POST /api/config/restart</code> restarts EOS Connect in place. It answers
+                        <strong>202</strong> immediately and tears down afterwards &mdash; the response
+                        has to reach you over the socket the shutdown is about to close. A second call
+                        while one is already running answers <strong>409</strong>.</p>
+                    <pre><code>curl -sS -X POST http://localhost:8081/api/config/restart \
+  -H 'Content-Type: application/json' -d '{"reason":"applied MQTT settings"}'
+
+{"status": "restarting", "pid": 1, "poll": "/api/boot/status"}</code></pre>
+                    <p>The optional <code>reason</code> is recorded in the log, truncated at 200
+                        characters. Poll <a href="#boot-api"><code>/api/boot/status</code></a> to follow
+                        the restart: it starts answering again a second or so later, and 404s once the
+                        application is back up.</p>
+                    <p>The process is replaced with <code>os.execv</code> rather than exited, so the
+                        container never stops and the PID does not change. That is also how you verify
+                        one happened: the log shows the startup banner a second time while
+                        <code>docker ps</code> reports unchanged container uptime.</p>
+                    <div class="alert alert-info">
+                        <p>Served by the settings blueprint, which the boot server also mounts &mdash; so
+                            this endpoint answers during a slow start and in rescue mode, not only on a
+                            fully started application.</p>
+                    </div>
+
+                    <h3 id="boot-api">Startup progress</h3>
+                    <p><code>GET /api/boot/status</code> reports how far the current start has got. It
+                        exists only while EOS Connect is still starting: once the application is up the
+                        route is gone and the request returns <strong>404</strong>. That makes it a
+                        readiness probe &mdash; a 404 means ready, a 200 means still coming up.</p>
+
+                    <div class="scroll-x">
+                        <table>
+                            <thead>
+                                <tr>
+                                    <th>Field</th>
+                                    <th>Meaning</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                <tr>
+                                    <td><code>ready</code></td>
+                                    <td>Always <code>false</code> here &mdash; a ready application does not
+                                        serve this route.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>fatal</code></td>
+                                    <td><code>null</code>, or <code>{component, message, also}</code> when a
+                                        required component failed and EOS Connect is in rescue mode.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>current</code> / <code>current_label</code></td>
+                                    <td>The step running right now, e.g. <code>mqtt</code> /
+                                        <code>MQTT broker</code>.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>done</code> / <code>total</code></td>
+                                    <td>Progress. <code>total</code> is the whole step catalogue and does not
+                                        change, so <code>done / total</code> is a usable fraction.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>elapsed_s</code></td>
+                                    <td>Seconds since the start began.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>steps</code></td>
+                                    <td>Every step as <code>{id, label, state, duration_ms, detail}</code>.
+                                        <code>state</code> is <code>pending</code>, <code>running</code>,
+                                        <code>ok</code>, <code>failed</code> or <code>skipped</code>.</td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+
+                    <pre><code>curl -s "http://localhost:8081/api/boot/status" | jq '{done, total, current_label, fatal}'</code></pre>
+
+                    <p>The settings API (<code>/api/config/...</code>) and the log routes answer for the
+                        whole of startup and in rescue mode, which is what makes a failed start
+                        recoverable without touching the host.</p>
                 </div>
 
                 <div class="content-section">
@@ -512,7 +595,12 @@ curl -X POST "http://localhost:8081/api/backup/import?dry_run=1" \
                                 <tr>
                                     <td><code>control/eos_homeappliance_start_hour</code></td>
                                     <td>hour</td>
-                                    <td>Hour the appliance should start</td>
+                                    <td>Hour of the clock (0&ndash;23) the appliance should start. Cannot distinguish today from tomorrow &mdash; use <code>control/eos_homeappliance_start_time</code> when that matters.</td>
+                                </tr>
+                                <tr>
+                                    <td><code>control/eos_homeappliance_start_time</code></td>
+                                    <td>&mdash;</td>
+                                    <td>The same start as a full ISO8601 timestamp, so a slot scheduled for tomorrow is unambiguous</td>
                                 </tr>
                                 <tr>
                                     <td><code>control/override_active</code></td>
@@ -903,18 +991,40 @@ if soc &lt; 20 and not override_active:
                         <code>unavailable</code> each get their own message.</p>
 
                     <p><code>POST /api/config/test-timeseries</code> does the same job for a whole series. It
-                        takes <code>domain</code>, either <code>"price"</code> or <code>"pv"</code>, plus the
+                        takes <code>domain</code> &mdash; <code>"price"</code>, <code>"pv"</code> or
+                        <code>"feed_in"</code> &mdash; plus the
                         same style of unsaved overrides. Success returns <code>entry_count</code>,
-                        <code>resolution_seconds</code>, <code>value_unit</code>, <code>warnings</code>, and a
-                        short <code>slots</code> sample so you can eyeball the numbers and the units. Failure
-                        returns <code>ok: false</code> with an <code>error</code> and a <code>field</code>
-                        naming the setting most likely at fault.</p>
+                        <code>resolution_seconds</code>, <code>value_unit</code>,
+                        <code>first_slot</code>/<code>last_slot</code>/<code>covered_slots</code> (where the
+                        series lands on the 48&nbsp;h optimization window), <code>warnings</code>, and a
+                        short <code>slots</code> sample so you can eyeball the numbers and the units. A
+                        series that never touches the window fails the test — the running interface would
+                        fall back to its last good data. Failure returns <code>ok: false</code> with an
+                        <code>error</code> and a <code>field</code> naming the setting most likely at
+                        fault.</p>
 
                     <div class="alert alert-warning">
                         <p><strong>Both routes answer HTTP 200 even when the test fails.</strong> The HTTP
                             status tells you the probe ran, not that it succeeded. Branch on the
                             <code>ok</code> field.</p>
                     </div>
+
+                    <h3 id="timeseries-doctor">The offline timeseries doctor</h3>
+                    <p>The same analysis is available as a command-line tool, for a payload pasted into a
+                        support thread or a sensor on a machine the web UI cannot reach. It prints where
+                        every entry lands on the optimization grid &mdash; slot by slot, with the local
+                        wall-clock time, the covered fraction and the value &mdash; and ends with the exact
+                        verdict the &ldquo;Test connection&rdquo; button would render. <code>--today</code>
+                        anchors the grid on any date, so a DST changeover can be played through without
+                        waiting for one; the exit code is 0 only when the verdict is ok.</p>
+
+                    <pre><code>python scripts/timeseries_doctor.py \
+  --domain price --tz Europe/Berlin --time-frame 3600 \
+  --file payload.json --path attributes.data
+
+python scripts/timeseries_doctor.py \
+  --domain pv --url http://homeassistant:8123/api/states/sensor.pv \
+  --token "$HA_TOKEN" --today 2026-10-25</code></pre>
 
                     <h3 id="sign-conventions">Automatic sign-convention detection</h3>
                     <p>This is the part that really is automatic, and it has nothing to do with finding

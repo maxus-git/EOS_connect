@@ -9,16 +9,17 @@ migration logic, and GitHub Pages documentation all consume this registry.
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-
 # Keys that stay in config.yaml / options.json (bootstrap) — NOT stored in SQLite.
 # Includes both config.yaml names and HA addon options.json names.
-BOOTSTRAP_KEYS = frozenset({
-    "eos_connect_web_port",
-    "web_port",
-    "time_zone",
-    "log_level",
-    "data_path",
-})
+BOOTSTRAP_KEYS = frozenset(
+    {
+        "eos_connect_web_port",
+        "web_port",
+        "time_zone",
+        "log_level",
+        "data_path",
+    }
+)
 
 
 # Sensor names the schema used to ship as defaults. They were hints, never entities —
@@ -33,16 +34,18 @@ BOOTSTRAP_KEYS = frozenset({
 # tests/config_web/test_runtime_import_layout.py), so it cannot import this — and it
 # does not need to: by the time a value reaches an interface it is either empty or a
 # real entity name.
-LEGACY_SENSOR_PLACEHOLDERS = frozenset({
-    "Load_Power",
-    "battery_SOC",
-    "Wallbox_Power",
-    "additional_load_1_sensor",
-})
+LEGACY_SENSOR_PLACEHOLDERS = frozenset(
+    {
+        "Load_Power",
+        "battery_SOC",
+        "Wallbox_Power",
+        "additional_load_1_sensor",
+    }
+)
 
 # data_source.type values that actually poll a remote instance. A plain list because
 # it is serialized into ``depends_on`` and shipped to the browser.
-REMOTE_DATA_SOURCE_TYPES = ["homeassistant", "openhab"]
+REMOTE_DATA_SOURCE_TYPES = ["homeassistant", "openhab", "evcc"]
 
 # The sensors load and battery cannot read anything without, once a remote data source
 # is connected. Maps the config key to the Settings section that sets it.
@@ -57,19 +60,22 @@ DATA_SOURCE_REQUIRED_SENSORS = {
 # and the JSON export script.
 # Order reflects recommended user setup flow (for wizard and settings organization).
 SECTION_META = {
-    "eos":                {"icon": "fa-server",          "label": "Optimizer"},
-    "evcc":               {"icon": "fa-car",             "label": "EVCC"},
-    "inverter":           {"icon": "fa-microchip",       "label": "Inverter"},
-    "data_source":        {"icon": "fa-plug",            "label": "Data Source"},
-    "battery":            {"icon": "fa-battery-full",    "label": "Battery"},
-    "load":               {"icon": "fa-bolt",            "label": "Load"},
-    "managed_loads":      {"icon": "fa-sliders",         "label": "Managed Loads"},
-    "price":              {"icon": "fa-coins",           "label": "Price"},
-    "pv_forecast_source": {"icon": "fa-sun",             "label": "PV Source"},
-    "pv_forecast":        {"icon": "fa-solar-panel",     "label": "PV Installations"},
-    "pv_autoscaling":     {"icon": "fa-chart-line",      "label": "PV Auto-Scaling"},
-    "mqtt":               {"icon": "fa-tower-broadcast",  "label": "MQTT"},
-    "system":             {"icon": "fa-gears",           "label": "System"},
+    "eos": {"icon": "fa-server", "label": "Optimizer"},
+    # Data Source before EVCC: picking EVCC here is what configures its address,
+    # and the EVCC section then has nothing left to answer and drops out of the
+    # nav. Asking for it first meant asking for the same URL twice.
+    "data_source": {"icon": "fa-plug", "label": "Data Source"},
+    "evcc": {"icon": "fa-car", "label": "EVCC"},
+    "inverter": {"icon": "fa-microchip", "label": "Inverter"},
+    "battery": {"icon": "fa-battery-full", "label": "Battery"},
+    "load": {"icon": "fa-bolt", "label": "Load"},
+    "managed_loads": {"icon": "fa-sliders", "label": "Managed Loads"},
+    "price": {"icon": "fa-coins", "label": "Price"},
+    "pv_forecast_source": {"icon": "fa-sun", "label": "PV Source"},
+    "pv_forecast": {"icon": "fa-solar-panel", "label": "PV Installations"},
+    "pv_autoscaling": {"icon": "fa-chart-line", "label": "PV Auto-Scaling"},
+    "mqtt": {"icon": "fa-tower-broadcast", "label": "MQTT"},
+    "system": {"icon": "fa-gears", "label": "System"},
 }
 
 # Outside-temperature providers. Mirrors ``interfaces.temperature_forecast
@@ -79,7 +85,12 @@ TEMPERATURE_SOURCES = ["openmeteo", "akkudoktor"]
 
 
 # Location-based PV forecast sources that require pv_forecast array configuration
-LOCATION_BASED_PV_SOURCES = ["akkudoktor", "openmeteo", "openmeteo_local", "forecast_solar"]
+LOCATION_BASED_PV_SOURCES = [
+    "akkudoktor",
+    "openmeteo",
+    "openmeteo_local",
+    "forecast_solar",
+]
 
 
 # Sections stored as a *list of entries* rather than a flat group of keys. Their
@@ -101,13 +112,32 @@ MANAGED_LOAD_TYPES = [
     "sauna",
     "hot_water_tank",
     "buffer_tank",
+    "space_heating",
     "external_contingent",
     "external_profile",
 ]
 
 # Types whose demand comes from stored heat, so the thermal fields apply.
 MANAGED_LOAD_THERMAL_TYPES = [
-    "pool_heatpump", "sauna", "hot_water_tank", "buffer_tank",
+    "pool_heatpump",
+    "sauna",
+    "hot_water_tank",
+    "buffer_tank",
+    "space_heating",
+]
+
+# Types whose physical starting values are derived from a description of the building
+# (living area, construction, insulation) rather than entered directly.
+MANAGED_LOAD_BUILDING_TYPES = ["space_heating"]
+MANAGED_LOAD_CONSTRUCTIONS = ["massive", "light"]
+MANAGED_LOAD_EMITTERS = ["floor", "radiators"]
+MANAGED_LOAD_BUILDING_FORMS = ["detached", "semi_detached", "terraced", "apartment"]
+MANAGED_LOAD_INSULATION = [
+    "before_1979",
+    "1979_1994",
+    "1995_2015",
+    "renovated",
+    "new_build",
 ]
 
 # Types the planner and the release gate apply to - everything except a pushed profile,
@@ -130,6 +160,13 @@ MANAGED_LOAD_COVER_TYPES = ["pool_heatpump"]
 # Placement strategies offered to the user.
 MANAGED_LOAD_STRATEGIES = ["combined", "cheapest_slots", "pv_surplus"]
 
+# Where a load's per-slot efficiency comes from. Mirrors ``loads.efficiency.SOURCES``.
+MANAGED_LOAD_EFFICIENCY_SOURCES = ["off", "cop", "ambient", "pushed"]
+MANAGED_LOAD_EFFICIENCY_REFERENCES = ["warmest", "coolest"]
+
+# How a heated store is planned. Mirrors ``loads.models.thermal.PLANNING_MODES``.
+MANAGED_LOAD_PLANNING_MODES = ["energy", "temperature"]
+
 
 @dataclass
 class FieldDef:
@@ -145,9 +182,18 @@ class FieldDef:
     help_url: str = ""  # link to GitHub Pages docs anchor
     validation: dict = field(default_factory=dict)  # min, max, pattern, choices
     depends_on: Optional[dict] = None  # conditional visibility rules
-    description_map: Optional[dict] = None  # dynamic descriptions with parent refs
+    description_map: Optional[dict] = None
+    # A note shown under the field while a condition holds, with a link to the
+    # section that resolves it. Shaped {"when": <depends_on-shaped>, "text": str,
+    # "link": <section>} - "when" is evaluated by the same code that decides
+    # whether the field is visible at all, so the two cannot drift apart.
+    notice_when: Optional[dict] = None  # dynamic descriptions with parent refs
     hot_reload: bool = False
     display_group: str = ""  # sub-grouping for UI layout
+    # Set on a value_unit field to anchor a "Test connection" panel: names the
+    # probe domain and lets the frontend derive the field prefix, instead of
+    # sniffing key suffixes and hardcoding section->domain maps.
+    timeseries_domain: str = ""
 
 
 class ConfigSchema:
@@ -179,8 +225,7 @@ class ConfigSchema:
         level_order = {"getting_started": 0, "standard": 1, "expert": 2}
         max_level = level_order.get(level, 2)
         return [
-            f for f in self._fields.values()
-            if level_order.get(f.level, 2) <= max_level
+            f for f in self._fields.values() if level_order.get(f.level, 2) <= max_level
         ]
 
     def all_fields(self) -> list[FieldDef]:
@@ -240,6 +285,8 @@ class ConfigSchema:
             # Include description_map for fields that have dynamic descriptions
             if f.description_map:
                 field_obj["description_map"] = f.description_map
+            if f.notice_when:
+                field_obj["notice_when"] = f.notice_when
             result.append(field_obj)
         return result
 
@@ -254,7 +301,7 @@ class ConfigSchema:
 
         Returns a dict like: {"load": {"source": "default", ...}, "battery": {...}, ...}
         Top-level keys (no dot) become top-level dict entries.
-        
+
         Special handling: the sections in ``LIST_SECTIONS`` are lists built separately
         by the merger, so they are excluded from the flat defaults dict and seeded as
         empty lists instead.
@@ -283,6 +330,169 @@ class ConfigSchema:
 # Field definitions — the SINGLE SOURCE OF TRUTH
 # ---------------------------------------------------------------------------
 
+
+def _timeseries_source_fields(
+    section,
+    key_prefix,
+    source_key,
+    domain,
+    default_sensor,
+    help_url,
+    display_group,
+    unit_choices,
+    default_unit,
+    unit_description,
+):
+    """
+    The six connection fields every timeseries-capable domain needs.
+
+    price, pv_forecast_source and the feed-in source are all generated from
+    here. The managed loads keep their hand-written copy deliberately: their
+    fields gate on the load's ``type`` with section-relative keys (they are
+    list entries), default to the central HA connection, and carry prose
+    written for that context — generating them would mean parameterizing
+    every one of those differences away.
+
+    Args:
+        section: Schema section the fields belong to.
+        key_prefix: Full key prefix including the trailing separator, e.g.
+            ``"price.feed_in_"`` — fields become ``<prefix>data_url`` etc.
+        source_key: The source-select key gating visibility.
+        domain: Probe domain name, stamped on the value_unit field so the UI
+            anchors a "Test connection" panel to this group.
+        default_sensor: Suggested HA entity for central mode.
+        help_url: Docs anchor for the whole group (hand-written prose).
+        display_group: UI sub-grouping.
+        unit_choices: Accepted value_unit spellings.
+        default_unit: The unit the common sources deliver.
+        unit_description: Prose for the unit field.
+    """
+    gate = {source_key: ["timeseries"]}
+    return [
+        FieldDef(
+            key=f"{key_prefix}use_ha_central_data_source",
+            field_type="bool",
+            default=False,
+            section=section,
+            level="standard",
+            description=(
+                "Use the centrally configured Home Assistant instance (from Data "
+                "Source) instead of manually specifying URL and token"
+            ),
+            help_url=help_url,
+            depends_on=dict(gate),
+            hot_reload=True,
+            display_group=display_group,
+        ),
+        FieldDef(
+            key=f"{key_prefix}ha_sensor_name",
+            field_type="str",
+            default=default_sensor,
+            section=section,
+            level="getting_started",
+            description=(
+                f"Home Assistant sensor entity containing the timeseries data "
+                f"(e.g., {default_sensor})"
+            ),
+            help_url=help_url,
+            notice_when={
+                # The central connection is the data source, and on EVCC that
+                # has no /api/states to read a named entity from. EVCC is
+                # selectable as a source in its own right just above; this is
+                # for a site that deliberately wants a Home Assistant entity.
+                "when": {
+                    "data_source.type": ["evcc"],
+                    "data_source.supplementary_type": ["default", ""],
+                },
+                "text": (
+                    "Reading a Home Assistant entity through the central data "
+                    "source needs one that has entities - EVCC does not. Set up "
+                    "a supplementary data source, or pick EVCC as this source "
+                    "directly instead."
+                ),
+                "link": "data_source",
+            },
+            depends_on={
+                **gate,
+                f"{key_prefix}use_ha_central_data_source": [True],
+            },
+            hot_reload=True,
+            display_group=display_group,
+        ),
+        FieldDef(
+            key=f"{key_prefix}data_path",
+            field_type="str",
+            default="attributes.data",
+            section=section,
+            level="standard",
+            description=(
+                "JSON path to the timeseries array in the response. For HA "
+                "sensors: 'attributes.data'. For custom HTTP servers: 'data', "
+                "'values', etc."
+            ),
+            help_url=help_url,
+            depends_on=dict(gate),
+            hot_reload=True,
+            display_group=display_group,
+        ),
+        FieldDef(
+            key=f"{key_prefix}data_url",
+            field_type="str",
+            default=f"http://homeassistant.local:8123/api/states/{default_sensor}",
+            section=section,
+            level="getting_started",
+            description=(
+                "Data source URL. For Home Assistant: "
+                "http://[HA_HOST]:[PORT]/api/states/[sensor_entity]. "
+                "For HTTP servers: an endpoint returning a JSON array in EVCC's "
+                "{start, end, value} format; 'end' is optional. The unit of "
+                f"'value' is set by {key_prefix}value_unit."
+            ),
+            help_url=help_url,
+            depends_on={
+                **gate,
+                f"{key_prefix}use_ha_central_data_source": [False],
+            },
+            validation={"pattern": r"^https?://.+"},
+            hot_reload=True,
+            display_group=display_group,
+        ),
+        FieldDef(
+            key=f"{key_prefix}data_token",
+            field_type="password",
+            default="",
+            section=section,
+            level="standard",
+            description=(
+                "Optional bearer token for API authentication "
+                "(used as Authorization: Bearer [token]). "
+                "Leave empty for unauthenticated endpoints."
+            ),
+            help_url=help_url,
+            depends_on={
+                **gate,
+                f"{key_prefix}use_ha_central_data_source": [False],
+            },
+            hot_reload=True,
+            display_group=display_group,
+        ),
+        FieldDef(
+            key=f"{key_prefix}value_unit",
+            field_type="select",
+            default=default_unit,
+            section=section,
+            level="getting_started",
+            description=unit_description,
+            help_url=help_url,
+            validation={"choices": list(unit_choices)},
+            depends_on=dict(gate),
+            hot_reload=True,
+            display_group=display_group,
+            timeseries_domain=domain,
+        ),
+    ]
+
+
 _ALL_FIELDS: list[FieldDef] = [
     # ===== DATA SOURCE (unified HA/OpenHAB connection) =====
     FieldDef(
@@ -294,7 +504,7 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Primary data source for load and battery data",
         labels=["restart_required"],
         help_url="config-data.html#data-source",
-        validation={"choices": ["homeassistant", "openhab", "default"]},
+        validation={"choices": ["homeassistant", "openhab", "evcc", "default"]},
         display_group="Connection",
     ),
     FieldDef(
@@ -303,12 +513,22 @@ _ALL_FIELDS: list[FieldDef] = [
         default="http://homeassistant:8123",
         section="data_source",
         level="getting_started",
-        description="URL of your Home Assistant or OpenHAB instance",
+        description="URL of your Home Assistant, OpenHAB or EVCC instance",
         labels=["restart_required"],
         help_url="config-data.html#data-source",
         validation={"pattern": r"^https?://.+"},
-        depends_on={"data_source.type": ["homeassistant", "openhab"]},
+        depends_on={"data_source.type": ["homeassistant", "openhab", "evcc"]},
         display_group="Connection",
+        description_map={
+            "data_source.type": {
+                "evcc": (
+                    "URL of your EVCC instance — the only place the address is "
+                    "configured when EVCC reads the consumption"
+                ),
+                "homeassistant": "URL of your Home Assistant instance",
+                "openhab": "URL of your OpenHAB instance",
+            }
+        },
     ),
     FieldDef(
         key="data_source.access_token",
@@ -331,10 +551,73 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Disable SSL certificate verification (use with private/self-signed CA)",
         labels=["restart_required"],
         help_url="config-data.html#data-source",
-        depends_on={"data_source.type": ["homeassistant", "openhab"]},
+        depends_on={"data_source.type": ["homeassistant", "openhab", "evcc"]},
         display_group="Connection",
     ),
-
+    FieldDef(
+        key="data_source.supplementary_type",
+        field_type="select",
+        default="default",
+        section="data_source",
+        level="standard",
+        description=(
+            "A second connection, for what EVCC does not carry: the battery "
+            "temperature, an inverter controlled through Home Assistant, the "
+            "sensors behind managed loads, and any forecast set to read a Home "
+            "Assistant entity. Leave it off unless one of those applies"
+        ),
+        labels=["restart_required"],
+        help_url="config-data.html#data-source-evcc",
+        validation={"choices": ["homeassistant", "openhab", "default"]},
+        depends_on={"data_source.type": ["evcc"]},
+        display_group="Supplementary Data Source",
+    ),
+    FieldDef(
+        key="data_source.supplementary_url",
+        field_type="str",
+        default="http://homeassistant:8123",
+        section="data_source",
+        level="standard",
+        description="URL of that second instance (Home Assistant or openHAB)",
+        labels=["restart_required"],
+        help_url="config-data.html#data-source-evcc",
+        validation={"pattern": r"^https?://.+"},
+        depends_on={
+            "data_source.type": ["evcc"],
+            "data_source.supplementary_type": ["homeassistant", "openhab"],
+        },
+        display_group="Supplementary Data Source",
+    ),
+    FieldDef(
+        key="data_source.supplementary_access_token",
+        field_type="password",
+        default="",
+        section="data_source",
+        level="standard",
+        description="Access token of that instance (Home Assistant only)",
+        labels=["restart_required"],
+        help_url="config-data.html#data-source-evcc",
+        depends_on={
+            "data_source.type": ["evcc"],
+            "data_source.supplementary_type": ["homeassistant"],
+        },
+        display_group="Supplementary Data Source",
+    ),
+    FieldDef(
+        key="data_source.supplementary_ssl_ignore",
+        field_type="bool",
+        default=False,
+        section="data_source",
+        level="expert",
+        description="Disable SSL verification for the supplementary connection",
+        labels=["restart_required"],
+        help_url="config-data.html#data-source-evcc",
+        depends_on={
+            "data_source.type": ["evcc"],
+            "data_source.supplementary_type": ["homeassistant", "openhab"],
+        },
+        display_group="Supplementary Data Source",
+    ),
     # ===== LOAD =====
     FieldDef(
         key="load.source",
@@ -344,7 +627,7 @@ _ALL_FIELDS: list[FieldDef] = [
         level="expert",
         description="Override data source for load (uses global data source if empty)",
         labels=["deprecated", "restart_required"],
-        validation={"choices": ["homeassistant", "openhab", "default", ""]},
+        validation={"choices": ["homeassistant", "openhab", "evcc", "default", ""]},
         display_group="Connection Override",
         help_url="config-data.html#load",
     ),
@@ -378,9 +661,10 @@ _ALL_FIELDS: list[FieldDef] = [
         level="getting_started",
         description=(
             "Entity/item reporting household load power in watts — e.g. "
-            "sensor.house_power (Home Assistant) or Load_Power (openHAB)"
+            "sensor.house_power (Home Assistant), Load_Power (openHAB) or "
+            "group:home (EVCC fills this in: the household meter it measures)"
         ),
-        labels=["restart_required"],
+        labels=["restart_required", "evcc_managed"],
         help_url="config-data.html#load",
         depends_on={"data_source.type": REMOTE_DATA_SOURCE_TYPES},
         display_group="Sensors",
@@ -443,12 +727,17 @@ _ALL_FIELDS: list[FieldDef] = [
         section="load",
         level="standard",
         description=(
-            "Entity/item for wallbox power data in watts — e.g. sensor.wallbox_power "
-            "(leave empty if not used)"
+            "Entity/item for wallbox power data in watts — e.g. "
+            "sensor.wallbox_power (leave empty if not used). Not offered with an "
+            "EVCC data source: its household meter already excludes every "
+            "charging point, so there is nothing left to subtract"
         ),
         labels=["restart_required"],
         help_url="config-data.html#load",
-        depends_on={"data_source.type": REMOTE_DATA_SOURCE_TYPES},
+        # Home Assistant and openHAB only. EVCC's ``group:home`` is a residual
+        # that already has the loadpoints taken out, so subtracting them a second
+        # time would remove charging energy the base load never carried.
+        depends_on={"data_source.type": ["homeassistant", "openhab"]},
         display_group="Sensors",
     ),
     FieldDef(
@@ -457,10 +746,28 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="load",
         level="standard",
-        description="Entity/item for additional load power in watts (leave empty if not used)",
+        description=(
+            "Entity/item for additional load power in watts — e.g. "
+            "sensor.heatpump_power (Home Assistant) or group:consumer:HeatPump "
+            "(EVCC, naming one of its metered appliances by its EVCC title). "
+            "Leave empty if not used"
+        ),
         labels=["restart_required"],
         help_url="config-data.html#load",
+        depends_on={"data_source.type": REMOTE_DATA_SOURCE_TYPES},
         display_group="Additional Load",
+        notice_when={
+            "when": {
+                "data_source.type": ["evcc"],
+                "data_source.supplementary_type": ["default", ""],
+            },
+            "text": (
+                "EVCC only meters what it meters. To name a Home Assistant or "
+                "openHAB entity here instead of an EVCC series "
+                "(group:consumer:<title>), set up a supplementary data source."
+            ),
+            "link": "data_source",
+        },
     ),
     FieldDef(
         key="load.additional_load_1_runtime",
@@ -468,7 +775,7 @@ _ALL_FIELDS: list[FieldDef] = [
         default=0,
         section="load",
         level="standard",
-        description="Runtime for additional load 1 in minutes (0 = not used)",
+        description="Runtime for additional load 1 in hours (0 = not used)",
         labels=["restart_required"],
         help_url="config-data.html#load",
         validation={"min": 0},
@@ -488,7 +795,6 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"load.additional_load_1_sensor": "!empty"},
         display_group="Additional Load",
     ),
-
     FieldDef(
         key="load.managed_loads_max_power_w",
         field_type="int",
@@ -519,7 +825,6 @@ _ALL_FIELDS: list[FieldDef] = [
         validation={"min": 30, "max": 3600},
         display_group="Managed Loads",
     ),
-
     # ===== EOS =====
     FieldDef(
         key="eos.source",
@@ -569,6 +874,23 @@ _ALL_FIELDS: list[FieldDef] = [
         help_url="config-optimizer.html#time-slot-config",
         validation={"choices": [900, 3600]},
         display_group="Optimization",
+        notice_when={
+            # Whether the Akkudoktor EOS server can plan quarter-hourly depends
+            # on its build: the deprecated /optimize endpoint runs GENETIC0,
+            # whose interval_sec is a computed constant of 3600, and only recent
+            # builds add /v1/optimize, which accepts 900 (issue #353). EOS
+            # Connect asks the server at startup rather than making the user
+            # find this out, so the notice describes the condition, not a ban.
+            "when": {"eos.source": ["eos_server"]},
+            "text": (
+                "Quarter-hourly planning needs a recent Akkudoktor EOS build - "
+                "older ones run an optimizer fixed to hourly slots. EOS Connect "
+                "asks your server when it starts and falls back to hourly if it "
+                "cannot, saying so in the log. EVopt and the built-in Local "
+                "EVopt always support it."
+            ),
+            "link": "eos",
+        },
     ),
     FieldDef(
         key="eos.timeout",
@@ -576,7 +898,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=180,
         section="eos",
         level="standard",
-        description="Timeout for optimization requests in seconds",
+        description=(
+            "Timeout for optimization requests in seconds. The built-in optimizer "
+            "spends at most 80 % of it solving, and never more than a quarter of "
+            "the optimization interval"
+        ),
         labels=[],
         help_url="config-optimizer.html#eos",
         validation={"min": 10, "max": 600},
@@ -615,14 +941,13 @@ _ALL_FIELDS: list[FieldDef] = [
         default=False,
         section="eos",
         level="expert",
-        description="Enable PV-to-battery charge control from optimizer dc_charge signal"+
-        " (Fronius Gen24 only)",
+        description="Enable PV-to-battery charge control from optimizer dc_charge signal"
+        + " (Fronius Gen24 only)",
         labels=["experimental"],
         help_url="config-optimizer.html#eos",
         display_group="Advanced",
         hot_reload=True,
     ),
-
     # --- Local EVopt (built-in optimizer) settings ---
     FieldDef(
         key="eos.local_evopt_charging_strategy",
@@ -632,13 +957,15 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description="Charging strategy for the built-in optimizer",
         help_url="config-optimizer.html#local-evopt",
-        validation={"choices": [
-            "charge_before_export",
-            "discharge_before_import",
-            "maximize_self_consumption",
-            "attenuate_grid_peaks",
-            "none",
-        ]},
+        validation={
+            "choices": [
+                "charge_before_export",
+                "discharge_before_import",
+                "maximize_self_consumption",
+                "attenuate_grid_peaks",
+                "none",
+            ]
+        },
         depends_on={"eos.source": "local_evopt"},
         display_group="Local Optimizer",
         hot_reload=True,
@@ -651,11 +978,13 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description="Discharging strategy for the built-in optimizer",
         help_url="config-optimizer.html#local-evopt",
-        validation={"choices": [
-            "discharge_before_import",
-            "emergency_reserve",
-            "none",
-        ]},
+        validation={
+            "choices": [
+                "discharge_before_import",
+                "emergency_reserve",
+                "none",
+            ]
+        },
         depends_on={"eos.source": "local_evopt"},
         display_group="Local Optimizer",
         hot_reload=True,
@@ -683,10 +1012,46 @@ _ALL_FIELDS: list[FieldDef] = [
         description="How charge left in the battery at the end of the planning "
         "horizon is priced",
         help_url="config-optimizer.html#local-evopt",
-        validation={"choices": [
-            "cheapest_ahead",
-            "stored_price",
-        ]},
+        validation={
+            "choices": [
+                "cheapest_ahead",
+                "stored_price",
+            ]
+        },
+        depends_on={"eos.source": "local_evopt"},
+        display_group="Local Optimizer",
+        hot_reload=True,
+    ),
+    FieldDef(
+        key="eos.local_evopt_plan_stability_scope",
+        field_type="select",
+        default="managed_loads",
+        section="eos",
+        level="expert",
+        description="Which decisions are kept close to the previous run's plan, so "
+        "near-equal options do not flip from one cycle to the next",
+        help_url="config-optimizer.html#plan-stability",
+        validation={
+            "choices": [
+                "off",
+                "managed_loads",
+                "managed_loads_and_battery",
+            ]
+        },
+        depends_on={"eos.source": "local_evopt"},
+        display_group="Local Optimizer",
+        hot_reload=True,
+    ),
+    FieldDef(
+        key="eos.local_evopt_plan_stability_weight",
+        field_type="float",
+        default=0.25,
+        section="eos",
+        level="expert",
+        description="Cost of changing the plan, as a fraction of the mean import "
+        "price per kWh moved (0 = off)",
+        help_url="config-optimizer.html#plan-stability",
+        validation={"min": 0, "max": 2},
         depends_on={"eos.source": "local_evopt"},
         display_group="Local Optimizer",
         hot_reload=True,
@@ -738,7 +1103,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=0,
         section="eos",
         level="expert",
-        description="CBC solver time limit in seconds for built-in optimizer (0 = no limit)",
+        description=(
+            "CBC solver time limit in seconds for built-in optimizer, all solver runs "
+            "of one optimization together (0 = 80 % of the timeout). Never more than "
+            "a quarter of the optimization interval"
+        ),
         help_url="config-optimizer.html#eos",
         validation={"min": 0, "max": 600},
         depends_on={"eos.source": "local_evopt"},
@@ -754,10 +1123,12 @@ _ALL_FIELDS: list[FieldDef] = [
         description="How charge left in the battery at the end of the planning "
         "horizon is priced",
         help_url="config-optimizer.html#local-evopt",
-        validation={"choices": [
-            "cheapest_ahead",
-            "stored_price",
-        ]},
+        validation={
+            "choices": [
+                "cheapest_ahead",
+                "stored_price",
+            ]
+        },
         depends_on={"eos.source": "evopt"},
         display_group="External Optimizer",
         hot_reload=True,
@@ -790,7 +1161,6 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="External Optimizer",
         labels=["restart_required"],
     ),
-
     # ===== PRICE =====
     FieldDef(
         key="price.source",
@@ -801,9 +1171,17 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Data source for electricity prices",
         hot_reload=True,
         help_url="config-price.html#price",
-        validation={"choices": [
-            "tibber", "smartenergy_at", "stromligning", "fixed_24h", "timeseries", "evcc", "default"
-        ]},
+        validation={
+            "choices": [
+                "tibber",
+                "smartenergy_at",
+                "stromligning",
+                "fixed_24h",
+                "timeseries",
+                "evcc",
+                "default",
+            ]
+        },
         display_group="Grid Price Provider",
     ),
     FieldDef(
@@ -844,7 +1222,7 @@ _ALL_FIELDS: list[FieldDef] = [
         key="price.fixed_24h_array",
         field_type="str",
         default="10.1,10.1,10.1,10.1,10.1,23,28.23,28.23,28.23,28.23,28.23,"
-                "23.52,23.52,23.52,23.52,28.17,28.17,34.28,34.28,34.28,34.28,34.28,28,23",
+        "23.52,23.52,23.52,23.52,28.17,28.17,34.28,34.28,34.28,34.28,34.28,28,23",
         section="price",
         level="standard",
         description="Exactly 24 comma-separated prices in ct/kWh (one per hour, 00:00-23:00). Automatically expanded to 48 or 192 slots based on time frame setting.",
@@ -890,113 +1268,24 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"price.energyforecast_enabled": [True]},
         display_group="Grid Price - Forecast (Advanced)",
     ),
-
     # ===== UNIFIED HTTP/HA DATA SOURCE (PRICES) =====
-    FieldDef(
-        key="price.use_ha_central_data_source",
-        field_type="bool",
-        default=False,
+    *_timeseries_source_fields(
         section="price",
-        level="standard",
-        description="Use centrally configured Home Assistant instance (from Data Source) "
-        "instead of manually specifying URL and token",
+        key_prefix="price.",
+        source_key="price.source",
+        domain="price",
+        default_sensor="sensor.grid_prices",
         help_url="config-price.html#price-sources",
-        depends_on={"price.source": ["timeseries"]},
-        hot_reload=True,
         display_group="Grid Price Provider",
-    ),
-    FieldDef(
-        key="price.ha_sensor_name",
-        field_type="str",
-        default="sensor.grid_prices",
-        section="price",
-        level="getting_started",
-        description="Home Assistant sensor entity containing price timeseries data "
-        "(e.g., sensor.grid_prices)",
-        help_url="config-price.html#price-sources",
-        depends_on={
-            "price.source": ["timeseries"],
-            "price.use_ha_central_data_source": [True],
-        },
-        hot_reload=True,
-        display_group="Grid Price Provider",
-    ),
-    FieldDef(
-        key="price.data_path",
-        field_type="str",
-        default="attributes.data",
-        section="price",
-        level="standard",
-        description=(
-            "JSON path to timeseries array in response. For HA sensors: "
-            "'attributes.data'. For custom HTTP servers: 'data', 'prices', 'values', "
-            "etc. (default: 'attributes.data')"
-        ),
-        help_url="config-price.html#price-sources",
-        depends_on={"price.source": ["timeseries"]},
-        hot_reload=True,
-        display_group="Grid Price Provider",
-    ),
-    FieldDef(
-        key="price.data_url",
-        field_type="str",
-        default="http://homeassistant.local:8123/api/states/sensor.grid_prices",
-        section="price",
-        level="getting_started",
-        description=(
-            "Data source URL. For Home Assistant: "
-            "http://[HA_HOST]:[PORT]/api/states/[sensor_entity]. "
-            "For HTTP servers: endpoint URL returning JSON timeseries. "
-            "Must return a JSON array in EVCC's {start, end, value} format; "
-            "'end' is optional. The unit of 'value' is set by price.value_unit."
-        ),
-        help_url="config-price.html#price-sources",
-        depends_on={
-            "price.source": ["timeseries"],
-            "price.use_ha_central_data_source": [False],
-        },
-        validation={"pattern": r"^https?://.+"},
-        hot_reload=True,
-        display_group="Grid Price Provider",
-    ),
-    FieldDef(
-        key="price.data_token",
-        field_type="password",
-        default="",
-        section="price",
-        level="standard",
-        description=(
-            "Optional bearer token for API authentication "
-            "(used as Authorization: Bearer [token]). "
-            "Leave empty for unauthenticated endpoints."
-        ),
-        help_url="config-price.html#price-sources",
-        depends_on={
-            "price.source": ["timeseries"],
-            "price.use_ha_central_data_source": [False],
-        },
-        hot_reload=True,
-        display_group="Grid Price Provider",
-    ),
-    FieldDef(
-        key="price.value_unit",
-        field_type="select",
-        default="EUR/kWh",
-        section="price",
-        level="getting_started",
-        description=(
+        unit_choices=["EUR/kWh", "ct/kWh", "EUR/Wh"],
+        default_unit="EUR/kWh",
+        unit_description=(
             "Unit of the 'value' field in the timeseries. Default matches EVCC's "
             "/api/tariff/grid and the common Home Assistant price integrations "
             "(EUR/kWh). Pick EUR/Wh only for a source that already delivers the "
             "internal unit."
         ),
-        help_url="config-price.html#price-sources",
-        validation={"choices": ["EUR/kWh", "ct/kWh", "EUR/Wh"]},
-        depends_on={"price.source": ["timeseries"]},
-        hot_reload=True,
-        display_group="Grid Price Provider",
     ),
-
     # ===== DYNAMIC FEED-IN PRICING ====="
     FieldDef(
         key="price.feed_in_source",
@@ -1006,7 +1295,9 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description="Source for feed-in (export) prices",
         help_url="config-price.html#price",
-        validation={"choices": ["fixed", "elpris_dk", "epex_spot", "evcc"]},
+        validation={
+            "choices": ["fixed", "elpris_dk", "epex_spot", "evcc", "timeseries"]
+        },
         hot_reload=True,
         display_group="Feed-In Price",
     ),
@@ -1044,7 +1335,28 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Static adjustment to feed-in price in ct/kWh (e.g., +3.5 for transport costs)",
         help_url="config-price.html#price",
         validation={"min": -10.0, "max": 10.0},
-        depends_on={"price.feed_in_source": ["elpris_dk", "epex_spot"]},
+        description_map={
+            "price.feed_in_source": {
+                "fixed": "Static adjustment to the fixed feed-in price in ct/kWh",
+                "elpris_dk": "Static adjustment to the Elpris DK price in ct/kWh (e.g., +3.5 for transport costs)",
+                "epex_spot": "Static adjustment to the EPEX Spot price in ct/kWh (e.g., +3.5 for transport costs)",
+                "evcc": "Static adjustment to the EVCC feed-in rate in ct/kWh",
+                "timeseries": "Static adjustment to the sourced feed-in price in ct/kWh",
+            }
+        },
+        # Every feed-in source applies (price + adder) * multiplier, so the
+        # fields have to be visible for every one of them. Listing only two
+        # meant the value was applied to evcc and timeseries but could neither
+        # be seen nor edited there.
+        depends_on={
+            "price.feed_in_source": [
+                "fixed",
+                "elpris_dk",
+                "epex_spot",
+                "evcc",
+                "timeseries",
+            ]
+        },
         hot_reload=True,
         display_group="Feed-In Price",
     ),
@@ -1057,7 +1369,24 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Relative multiplier for feed-in price (1.0 = no change, 1.05 = +5%)",
         help_url="config-price.html#price",
         validation={"min": 0.5, "max": 1.5},
-        depends_on={"price.feed_in_source": ["elpris_dk", "epex_spot"]},
+        description_map={
+            "price.feed_in_source": {
+                "fixed": "Multiplier on the fixed feed-in price (1.0 = no change)",
+                "elpris_dk": "Multiplier on the Elpris DK price (1.0 = no change, 1.05 = +5%)",
+                "epex_spot": "Multiplier on the EPEX Spot price (1.0 = no change, 1.05 = +5%)",
+                "evcc": "Multiplier on the EVCC feed-in rate (1.0 = no change)",
+                "timeseries": "Multiplier on the sourced feed-in price (1.0 = no change)",
+            }
+        },
+        depends_on={
+            "price.feed_in_source": [
+                "fixed",
+                "elpris_dk",
+                "epex_spot",
+                "evcc",
+                "timeseries",
+            ]
+        },
         hot_reload=True,
         display_group="Feed-In Price",
     ),
@@ -1074,13 +1403,38 @@ _ALL_FIELDS: list[FieldDef] = [
                 "fixed": "Clamp to 0 when market price (Akkudoktor reference) goes negative",
                 "elpris_dk": "Clamp to 0 when market price (Elpris DK) goes negative",
                 "epex_spot": "Clamp to 0 when market price (EPEX Spot) goes negative",
+                "evcc": "Clamp to 0 when the EVCC feed-in rate goes negative",
+                "timeseries": "Clamp to 0 when the sourced feed-in price goes negative",
             }
         },
-        depends_on={"price.feed_in_source": ["fixed", "elpris_dk", "epex_spot"]},
+        depends_on={
+            "price.feed_in_source": [
+                "fixed",
+                "elpris_dk",
+                "epex_spot",
+                "evcc",
+                "timeseries",
+            ]
+        },
         hot_reload=True,
         display_group="Feed-In Price",
     ),
-
+    *_timeseries_source_fields(
+        section="price",
+        key_prefix="price.feed_in_",
+        source_key="price.feed_in_source",
+        domain="feed_in",
+        default_sensor="sensor.feed_in_prices",
+        help_url="config-price.html#feed-in-timeseries",
+        display_group="Feed-In Price Provider",
+        unit_choices=["EUR/kWh", "ct/kWh", "EUR/Wh"],
+        default_unit="EUR/kWh",
+        unit_description=(
+            "Unit of the 'value' field in the feed-in timeseries. Default "
+            "matches EVCC and the common Home Assistant price integrations "
+            "(EUR/kWh)."
+        ),
+    ),
     # ===== BATTERY =====
     FieldDef(
         key="battery.source",
@@ -1090,7 +1444,7 @@ _ALL_FIELDS: list[FieldDef] = [
         level="expert",
         description="Override data source for battery (uses global data source if empty)",
         labels=["deprecated", "restart_required"],
-        validation={"choices": ["homeassistant", "openhab", "default", ""]},
+        validation={"choices": ["homeassistant", "openhab", "evcc", "default", ""]},
         display_group="Connection Override",
         help_url="config-battery.html#battery",
     ),
@@ -1124,9 +1478,9 @@ _ALL_FIELDS: list[FieldDef] = [
         level="getting_started",
         description=(
             "Entity/item for battery state of charge — e.g. sensor.battery_soc "
-            "(Home Assistant) or battery_SOC (openHAB)"
+            "(Home Assistant); EVCC fills this in from its live battery state"
         ),
-        labels=["restart_required"],
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery",
         depends_on={"data_source.type": REMOTE_DATA_SOURCE_TYPES},
         display_group="Core",
@@ -1137,8 +1491,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=11059,
         section="battery",
         level="getting_started",
-        description="Battery capacity in Wh",
-        labels=["restart_required"],
+        description=(
+            "Battery capacity in Wh. EVCC fills this in from its battery meter "
+            "when EVCC reads the data"
+        ),
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery",
         validation={"min": 100, "max": 1000000},
         display_group="Core",
@@ -1185,7 +1542,13 @@ _ALL_FIELDS: list[FieldDef] = [
         default=5,
         section="battery",
         level="getting_started",
-        description="Minimum battery SOC in percent",
+        description=(
+            "Minimum battery SOC in percent — your battery's physical operating "
+            "range. Filled in from EVCC where the battery reports its own "
+            "limits; EVCC's site-level buffer/priority SOC are charging "
+            "behaviour, not this, and are never used for it"
+        ),
+        labels=["evcc_managed"],
         help_url="config-battery.html#battery",
         validation={"min": 0, "max": 100},
         hot_reload=True,
@@ -1197,7 +1560,13 @@ _ALL_FIELDS: list[FieldDef] = [
         default=100,
         section="battery",
         level="getting_started",
-        description="Maximum battery SOC in percent",
+        description=(
+            "Maximum battery SOC in percent — your battery's physical operating "
+            "range. Filled in from EVCC where the battery reports its own "
+            "limits; EVCC's site-level buffer/priority SOC are charging "
+            "behaviour, not this, and are never used for it"
+        ),
+        labels=["evcc_managed"],
         help_url="config-battery.html#battery",
         validation={"min": 0, "max": 100},
         hot_reload=True,
@@ -1209,7 +1578,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=True,
         section="battery",
         level="standard",
-        description="Enable charging curve for controlled charging power according to SOC",
+        description=(
+            "Reduce the charge power as the battery fills, by SOC and battery "
+            "temperature. Always limits real charging; the built-in optimizer "
+            "(local_evopt) also plans with it. Never limits discharging"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#battery",
         display_group="Charging",
@@ -1220,11 +1593,26 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for battery temperature in °C (leave empty if not available)",
+        description=(
+            "Sensor for battery temperature in °C (leave empty if not available). "
+            "On an EVCC data source this reads through the supplementary Home "
+            "Assistant connection — EVCC has no temperature of its own"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#battery",
         depends_on={"data_source.type": REMOTE_DATA_SOURCE_TYPES},
         display_group="Sensors",
+        notice_when={
+            "when": {
+                "data_source.type": ["evcc"],
+                "data_source.supplementary_type": ["default", ""],
+            },
+            "text": (
+                "EVCC does not report a battery temperature at all. To use "
+                "one, set up a supplementary data source."
+            ),
+            "link": "data_source",
+        },
     ),
     FieldDef(
         key="battery.price_ct_kwh_accu",
@@ -1292,8 +1680,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for battery power in W (positive = charging)",
-        labels=["restart_required"],
+        description=(
+            "Sensor for battery power in W, positive = charging. EVCC supplies "
+            "its battery history directly, charged and discharged separately"
+        ),
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
         display_group="Battery Price Sensors",
@@ -1304,8 +1695,8 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for PV power in W",
-        labels=["restart_required"],
+        description="Sensor for PV power in W. EVCC supplies its PV meter history",
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
         display_group="Battery Price Sensors",
@@ -1316,8 +1707,8 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for grid power in W (positive = import)",
-        labels=["restart_required"],
+        description="Sensor for grid power in W, positive = import. EVCC supplies its grid meter history",
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
         display_group="Battery Price Sensors",
@@ -1328,8 +1719,12 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for load power in W",
-        labels=["restart_required"],
+        description=(
+            "Sensor for total household load in W, wallbox and managed loads "
+            "included — the same balance point PV and grid are measured at. "
+            "EVCC supplies its household history"
+        ),
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
         display_group="Battery Price Sensors",
@@ -1340,8 +1735,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="battery",
         level="standard",
-        description="Sensor for electricity price in €/kWh or ct/kWh",
-        labels=["restart_required"],
+        description=(
+            "Sensor for the current grid import price, not a forecast. EVCC "
+            "supplies its persisted tariff slots"
+        ),
+        labels=["restart_required", "evcc_managed"],
         help_url="config-battery.html#battery-price",
         depends_on={"battery.price_calculation_enabled": [True]},
         display_group="Battery Price Sensors",
@@ -1384,7 +1782,6 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"battery.price_calculation_enabled": [True]},
         display_group="Battery Price",
     ),
-
     # ===== PV FORECAST SOURCE =====
     FieldDef(
         key="pv_forecast_source.source",
@@ -1399,10 +1796,19 @@ _ALL_FIELDS: list[FieldDef] = [
         ),
         hot_reload=True,
         help_url="config-solar.html#pv-forecast-sources",
-        validation={"choices": [
-            "akkudoktor", "openmeteo", "openmeteo_local",
-            "forecast_solar", "evcc", "solcast", "victron", "timeseries", "default"
-        ]},
+        validation={
+            "choices": [
+                "akkudoktor",
+                "openmeteo",
+                "openmeteo_local",
+                "forecast_solar",
+                "evcc",
+                "solcast",
+                "victron",
+                "timeseries",
+                "default",
+            ]
+        },
         display_group="Provider",
     ),
     FieldDef(
@@ -1451,7 +1857,6 @@ _ALL_FIELDS: list[FieldDef] = [
         display_group="Provider",
         validation={"max_length": 1000, "required": True},
     ),
-
     # Use real data correction for EVCC PV forecast (source-level)
     FieldDef(
         key="pv_forecast_source.use_real_data_correction",
@@ -1465,114 +1870,24 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"pv_forecast_source.source": ["evcc"]},
         display_group="Provider",
     ),
-
     # ===== UNIFIED HTTP/HA DATA SOURCE (PV) =====
-    FieldDef(
-        key="pv_forecast_source.use_ha_central_data_source",
-        field_type="bool",
-        default=False,
+    *_timeseries_source_fields(
         section="pv_forecast_source",
-        level="standard",
-        description="Use centrally configured Home Assistant instance (from Data Source) "
-        "instead of manually specifying URL and token",
+        key_prefix="pv_forecast_source.",
+        source_key="pv_forecast_source.source",
+        domain="pv",
+        default_sensor="sensor.pv_forecast",
         help_url="config-solar.html#pv-forecast-sources",
-        depends_on={"pv_forecast_source.source": ["timeseries"]},
-        hot_reload=True,
         display_group="Provider",
-    ),
-    FieldDef(
-        key="pv_forecast_source.ha_sensor_name",
-        field_type="str",
-        default="sensor.pv_forecast",
-        section="pv_forecast_source",
-        level="getting_started",
-        description="Home Assistant sensor entity containing PV forecast timeseries data "
-        "(e.g., sensor.pv_forecast)",
-        help_url="config-solar.html#pv-forecast-sources",
-        depends_on={
-            "pv_forecast_source.source": ["timeseries"],
-            "pv_forecast_source.use_ha_central_data_source": [True],
-        },
-        hot_reload=True,
-        display_group="Provider",
-    ),
-    FieldDef(
-        key="pv_forecast_source.data_path",
-        field_type="str",
-        default="attributes.data",
-        section="pv_forecast_source",
-        level="standard",
-        description=(
-            "JSON path to timeseries array in response. For HA sensors: "
-            "'attributes.data'. For custom HTTP servers: 'data', 'forecast', 'values', "
-            "etc. (default: 'attributes.data')"
-        ),
-        help_url="config-solar.html#pv-forecast-sources",
-        depends_on={"pv_forecast_source.source": ["timeseries"]},
-        hot_reload=True,
-        display_group="Provider",
-    ),
-    FieldDef(
-        key="pv_forecast_source.data_url",
-        field_type="str",
-        default="http://homeassistant.local:8123/api/states/sensor.pv_forecast",
-        section="pv_forecast_source",
-        level="getting_started",
-        description=(
-            "Data source URL. For Home Assistant: "
-            "http://[HA_HOST]:[PORT]/api/states/[sensor_entity]. "
-            "For HTTP servers: endpoint URL returning JSON timeseries. "
-            "Must return a JSON array in EVCC's {start, end, value} format; "
-            "'end' is optional. The unit of 'value' is set by "
-            "pv_forecast_source.value_unit."
-        ),
-        help_url="config-solar.html#pv-forecast-sources",
-        depends_on={
-            "pv_forecast_source.source": ["timeseries"],
-            "pv_forecast_source.use_ha_central_data_source": [False],
-        },
-        validation={"pattern": r"^https?://.+"},
-        hot_reload=True,
-        display_group="Provider",
-    ),
-    FieldDef(
-        key="pv_forecast_source.data_token",
-        field_type="password",
-        default="",
-        section="pv_forecast_source",
-        level="standard",
-        description=(
-            "Optional bearer token for API authentication "
-            "(used as Authorization: Bearer [token]). "
-            "Leave empty for unauthenticated endpoints."
-        ),
-        help_url="config-solar.html#pv-forecast-sources",
-        depends_on={
-            "pv_forecast_source.source": ["timeseries"],
-            "pv_forecast_source.use_ha_central_data_source": [False],
-        },
-        hot_reload=True,
-        display_group="Provider",
-    ),
-    FieldDef(
-        key="pv_forecast_source.value_unit",
-        field_type="select",
-        default="W",
-        section="pv_forecast_source",
-        level="getting_started",
-        description=(
+        unit_choices=["W", "kW", "Wh", "kWh"],
+        default_unit="W",
+        unit_description=(
             "Unit of the 'value' field in the timeseries. Default matches EVCC's "
             "solar forecast and the usual Home Assistant PV sensors, which report "
             "power (W) per slot. Pick Wh/kWh for a source that reports energy per "
             "slot instead."
         ),
-        help_url="config-solar.html#pv-forecast-sources",
-        validation={"choices": ["W", "kW", "Wh", "kWh"]},
-        depends_on={"pv_forecast_source.source": ["timeseries"]},
-        hot_reload=True,
-        display_group="Provider",
     ),
-
     # ===== PV FORECAST (array of installations) ====="
     # Note: pv_forecast is a list — handled specially by merger/migration.
     # The schema defines the template for ONE pv_forecast entry.
@@ -1729,7 +2044,6 @@ _ALL_FIELDS: list[FieldDef] = [
         },
         display_group="Installation",
     ),
-
     # ===== PV AUTOSCALING =====
     FieldDef(
         key="pv_autoscaling.enabled",
@@ -1761,7 +2075,12 @@ _ALL_FIELDS: list[FieldDef] = [
         default="",
         section="pv_autoscaling",
         level="getting_started",
-        description="Entity/item for the cumulative PV generation counter (kWh) - REQUIRED for autoscaling to work",
+        description=(
+            "Entity/item for the cumulative PV generation counter (kWh) - "
+            "REQUIRED for autoscaling to work. EVCC fills this in with "
+            "pvEnergy, the site total from its live state"
+        ),
+        labels=["evcc_managed"],
         help_url="config-solar.html#pv-autoscaling",
         depends_on={"pv_autoscaling.enabled": [True]},
         validation={"required": True},
@@ -1774,10 +2093,16 @@ _ALL_FIELDS: list[FieldDef] = [
         default="homeassistant",
         section="pv_autoscaling",
         level="standard",
-        description="Data source type (Home Assistant or OpenHAB) for reading PV sensor",
+        description=(
+            "Data source type for reading the PV counter (Home Assistant, "
+            "OpenHAB, or EVCC - which publishes the site total as pvEnergy)"
+        ),
         help_url="config-solar.html#pv-autoscaling",
-        validation={"choices": ["homeassistant", "openhab"]},
-        depends_on={"pv_autoscaling.enabled": [True], "pv_autoscaling.use_ha_central_data_source": [False]},
+        validation={"choices": ["homeassistant", "openhab", "evcc"]},
+        depends_on={
+            "pv_autoscaling.enabled": [True],
+            "pv_autoscaling.use_ha_central_data_source": [False],
+        },
         hot_reload=True,
         display_group="Connection",
     ),
@@ -1789,7 +2114,10 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description="Override URL for data source (used when not reusing central Data Source)",
         help_url="config-solar.html#pv-autoscaling",
-        depends_on={"pv_autoscaling.enabled": [True], "pv_autoscaling.use_ha_central_data_source": [False]},
+        depends_on={
+            "pv_autoscaling.enabled": [True],
+            "pv_autoscaling.use_ha_central_data_source": [False],
+        },
         hot_reload=True,
         display_group="Connection",
     ),
@@ -1801,7 +2129,10 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description="Bearer token for manual data source access (only when not using central data source)",
         help_url="config-solar.html#pv-autoscaling",
-        depends_on={"pv_autoscaling.enabled": [True], "pv_autoscaling.use_ha_central_data_source": [False]},
+        depends_on={
+            "pv_autoscaling.enabled": [True],
+            "pv_autoscaling.use_ha_central_data_source": [False],
+        },
         hot_reload=True,
         display_group="Connection",
     ),
@@ -1813,7 +2144,10 @@ _ALL_FIELDS: list[FieldDef] = [
         level="expert",
         description="Skip TLS certificate verification for the manual data source (self-signed certificates)",
         help_url="config-solar.html#pv-autoscaling",
-        depends_on={"pv_autoscaling.enabled": [True], "pv_autoscaling.use_ha_central_data_source": [False]},
+        depends_on={
+            "pv_autoscaling.enabled": [True],
+            "pv_autoscaling.use_ha_central_data_source": [False],
+        },
         hot_reload=True,
         display_group="Connection",
     ),
@@ -1869,7 +2203,6 @@ _ALL_FIELDS: list[FieldDef] = [
         hot_reload=True,
         display_group="Limits",
     ),
-
     # ===== INVERTER =====
     FieldDef(
         key="inverter.type",
@@ -1880,16 +2213,38 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Inverter type for battery control (default = display only, no control)",
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
-        validation={"choices": [
-            "fronius_gen24", "fronius_gen24_legacy", "victron", "evcc",
-            "homeassistant", "default"
-        ]},
+        validation={
+            "choices": [
+                "fronius_gen24",
+                "fronius_gen24_legacy",
+                "victron",
+                "evcc",
+                "homeassistant",
+                "default",
+            ]
+        },
         # No depends_on: only one of these six choices has anything to do with the
         # Home Assistant data source.  Gating the whole select on
         # data_source.type == "homeassistant" hid it from everyone else, which on a
         # fresh install (type "default") meant the wizard's Inverter step rendered
         # nothing at all.  The HA-specific fields below carry the dependency instead.
         display_group="Hardware",
+        notice_when={
+            # The selected type is part of the condition. Without it the note
+            # stood on the page for every inverter - a Fronius owner was told
+            # about Home Assistant service calls they will never make.
+            "when": {
+                "inverter.type": ["homeassistant"],
+                "data_source.type": ["evcc"],
+                "data_source.supplementary_type": ["default", ""],
+            },
+            "text": (
+                "A Home Assistant inverter is driven through HA's own service "
+                "calls, which EVCC cannot make. This needs a supplementary "
+                "Home Assistant connection."
+            ),
+            "link": "data_source",
+        },
     ),
     FieldDef(
         key="inverter.address",
@@ -1900,7 +2255,9 @@ _ALL_FIELDS: list[FieldDef] = [
         description="IP address of the inverter",
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
-        depends_on={"inverter.type": ["fronius_gen24", "fronius_gen24_legacy", "victron"]},
+        depends_on={
+            "inverter.type": ["fronius_gen24", "fronius_gen24_legacy", "victron"]
+        },
         display_group="Hardware",
     ),
     FieldDef(
@@ -1933,7 +2290,10 @@ _ALL_FIELDS: list[FieldDef] = [
         default=5000,
         section="inverter",
         level="standard",
-        description="Maximum inverter grid charge rate in W",
+        description=(
+            "Maximum inverter grid charge rate in W — not exposed by EVCC even "
+            "when EVCC controls the battery, so this stays manual"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
         validation={"min": 0, "max": 500000},
@@ -1945,7 +2305,10 @@ _ALL_FIELDS: list[FieldDef] = [
         default=5000,
         section="inverter",
         level="standard",
-        description="Maximum inverter PV charge rate in W",
+        description=(
+            "Maximum inverter PV charge rate in W — not exposed by EVCC even "
+            "when EVCC controls the battery, so this stays manual"
+        ),
         labels=["restart_required"],
         help_url="config-battery.html#inverter",
         validation={"min": 0, "max": 500000},
@@ -1987,7 +2350,6 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"inverter.type": ["homeassistant"]},
         display_group="Home Assistant Service Calls",
     ),
-
     # ===== EVCC =====
     FieldDef(
         key="evcc.url",
@@ -1995,12 +2357,20 @@ _ALL_FIELDS: list[FieldDef] = [
         default="http://yourEVCCserver:7070",
         section="evcc",
         level="getting_started",
-        description="URL to your EVCC installation (leave default or empty if not used)",
+        description=(
+            "URL to your EVCC installation (leave default or empty if not used; "
+            "configured under Data Source when EVCC reads the consumption)"
+        ),
         labels=["restart_required"],
         help_url="config-system.html#evcc",
+        # One input, not two: with EVCC as the data source the address is typed
+        # on the Data Source page and this field stands down. The merge resolves
+        # it from there for every role that reads the evcc section, so there is
+        # nothing to keep in sync - and nothing written back here either, which
+        # is what once made the address impossible to change.
+        depends_on={"data_source.type": "!evcc"},
         display_group="Connection",
     ),
-
     # ===== MQTT =====
     FieldDef(
         key="mqtt.enabled",
@@ -2095,10 +2465,12 @@ _ALL_FIELDS: list[FieldDef] = [
         description="Prefix for HA MQTT auto-discovery topics",
         labels=["restart_required"],
         help_url="config-system.html#mqtt",
-        depends_on={"mqtt.enabled": [True, "enabled"], "mqtt.ha_mqtt_auto_discovery": [True]},
+        depends_on={
+            "mqtt.enabled": [True, "enabled"],
+            "mqtt.ha_mqtt_auto_discovery": [True],
+        },
         display_group="Home Assistant",
     ),
-
     # ===== SYSTEM (top-level settings) =====
     FieldDef(
         key="refresh_time",
@@ -2219,12 +2591,14 @@ _ALL_FIELDS: list[FieldDef] = [
         level="getting_started",
         description=(
             "What kind of load this is - it decides which settings apply. "
-            "Pool heat pump, sauna, hot water tank and buffer tank are heated stores "
-            "that EOS Connect schedules and releases itself. "
+            "Pool heat pump, sauna, hot water tank, buffer tank and space heating are "
+            "heated stores that EOS Connect schedules and releases itself - for space "
+            "heating the store is the house. "
             "External energy budget takes a "
-            "\"needs X Wh by then\" push and schedules it. "
+            '"needs X Wh by then" push and schedules it. '
             "External load profile takes a ready-made profile and injects it as given, "
-            "with no release signal - use it for space heating or air conditioning"
+            "with no release signal - use it for air conditioning or anything planned "
+            "elsewhere"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-load-profiles",
@@ -2255,10 +2629,41 @@ _ALL_FIELDS: list[FieldDef] = [
             "what the efficiency is measured from. Its history also leaves the "
             "household base load, so the appliance is never counted twice. If you only "
             "have a kWh meter, add a derivative helper in Home Assistant and point "
-            "this at that"
+            "this at that. On an EVCC data source the name is one of EVCC's own "
+            "metered series, e.g. group:consumer:Sauna"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-loads-sensor",
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Identity",
+        notice_when={
+            "when": {
+                "data_source.type": ["evcc"],
+                "data_source.supplementary_type": ["default", ""],
+            },
+            "text": (
+                "EVCC only meters what it meters. To name a Home Assistant or "
+                "openHAB entity here instead of an EVCC series "
+                "(group:consumer:<title>), set up a supplementary data source."
+            ),
+            "link": "data_source",
+        },
+    ),
+    FieldDef(
+        key="managed_loads.heat_sensor",
+        field_type="sensor",
+        default="",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Optional heat meter: entity/item counting the heat the heat pump has "
+            "delivered, in kWh (a running total, as most heat pumps report it). With it "
+            "the efficiency (COP) is measured - heat out over electricity in - instead "
+            "of assumed. Leave empty if you have none; the efficiency then stays at "
+            "its starting value"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-cop",
         depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
         display_group="Identity",
     ),
@@ -2291,7 +2696,8 @@ _ALL_FIELDS: list[FieldDef] = [
             "Remove this load's measured history from the household base load. Leave on "
             "unless the sensor named above overlaps another one already being "
             "subtracted - turning it off then makes the forecast count this appliance "
-            "twice"
+            "twice. An EVCC loadpoint series (group:loadpoint:...) is always already "
+            "outside the group:home meter, so it is never subtracted regardless"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-loads-sensor",
@@ -2315,7 +2721,92 @@ _ALL_FIELDS: list[FieldDef] = [
         validation={"min": 1, "max": 999},
         display_group="Identity",
     ),
-
+    # --- building (space heating) ---
+    FieldDef(
+        key="managed_loads.living_area_m2",
+        field_type="float",
+        default=150.0,
+        section="managed_loads",
+        level="getting_started",
+        description=(
+            "Heated living area in square metres. Together with the settings below it "
+            "gives the house's starting values - how much heat it stores and how fast "
+            "it loses it - which are then measured and corrected automatically"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"min": 10, "max": 2000},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.insulation",
+        field_type="select",
+        default="renovated",
+        section="managed_loads",
+        level="getting_started",
+        description=(
+            "How well the house is insulated: by the year it was built, or "
+            "'renovated' for an older house with insulated walls, roof and new "
+            "windows. Only the starting value of the losses depends on it"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_INSULATION},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.emitter",
+        field_type="select",
+        default="floor",
+        section="managed_loads",
+        level="getting_started",
+        description=(
+            "How the heat reaches the rooms: floor heating (low flow temperature, "
+            "efficient, slow) or radiators (higher flow temperature). Sets the starting "
+            "efficiency, and floor heating adds the screed to the stored heat"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_EMITTERS},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.construction",
+        field_type="select",
+        default="massive",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Masonry or concrete ('massive') stores about twice the heat of a timber "
+            "frame ('light'). When in doubt choose massive: guessing the house heavier "
+            "than it is costs far less than guessing it lighter"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_CONSTRUCTIONS},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
+    FieldDef(
+        key="managed_loads.building_form",
+        field_type="select",
+        default="detached",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "How much of the house faces outside: a detached house on all sides, a "
+            "terraced house on two, a flat often on one. Sets the starting value of "
+            "the surface that loses heat"
+        ),
+        labels=["restart_required"],
+        help_url="config-managed-loads.html#managed-loads-building",
+        validation={"choices": MANAGED_LOAD_BUILDING_FORMS},
+        depends_on={"type": MANAGED_LOAD_BUILDING_TYPES},
+        display_group="Building",
+    ),
     # --- thermal ---
     FieldDef(
         key="managed_loads.temp_sensor",
@@ -2397,7 +2888,9 @@ _ALL_FIELDS: list[FieldDef] = [
         level="standard",
         description=(
             "Stored volume in cubic metres. For a sauna this is a water-equivalent "
-            "that reproduces its heat-up time - the calibration corrects it over time"
+            "that reproduces its heat-up time - the calibration corrects it over time. "
+            "For space heating it is the house's water-equivalent, derived from the "
+            "living area - leave it empty unless you know better"
         ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-load-profiles",
@@ -2411,7 +2904,11 @@ _ALL_FIELDS: list[FieldDef] = [
         default=32.0,
         section="managed_loads",
         level="standard",
-        description="Surface losing heat, in square metres",
+        description=(
+            "Surface losing heat, in square metres. For space heating it is derived "
+            "from the living area and building form - leave it empty unless you know "
+            "the envelope area, e.g. from an energy certificate"
+        ),
         labels=["restart_required"],
         help_url="config-managed-loads.html#managed-load-profiles",
         validation={"min": 0.1, "max": 1000},
@@ -2449,6 +2946,26 @@ _ALL_FIELDS: list[FieldDef] = [
         hot_reload=True,
         help_url="config-managed-loads.html#managed-load-profiles",
         validation={"min": 1, "max": 100000},
+        display_group="Physical",
+    ),
+    FieldDef(
+        key="managed_loads.standby_threshold_w",
+        field_type="float",
+        default=0,
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Watts this appliance's own systems draw permanently even when it is not "
+            "running - circulation pumps, controls, standby electronics. Measured "
+            "power at or below this counts as that permanent draw: it stays in the "
+            "household load forecast and stays out of the appliance's calibration and "
+            "planning; anything above it is the appliance actually running. Leave 0 "
+            "when the sensor output falls to nearly nothing when off"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-standby",
+        validation={"min": 0, "max": 2000},
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
         display_group="Physical",
     ),
     FieldDef(
@@ -2513,7 +3030,6 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"type": MANAGED_LOAD_COVER_TYPES},
         display_group="Physical",
     ),
-
     # --- when it may run ---
     FieldDef(
         key="managed_loads.strategy",
@@ -2532,6 +3048,114 @@ _ALL_FIELDS: list[FieldDef] = [
         hot_reload=True,
         help_url="config-managed-loads.html#managed-loads-operation",
         validation={"choices": MANAGED_LOAD_STRATEGIES},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.planning_mode",
+        field_type="select",
+        default="energy",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "How the store is planned. Energy works out an amount for the next two days "
+            "and places it in the cheapest hours. Temperature hands the store itself to "
+            "the built-in optimizer, which follows its temperature hour by hour inside "
+            "the band from target minus deadband to target plus storage headroom - so it "
+            "can heat ahead on cheap power, bank PV surplus and wait for a warmer hour "
+            "on its own. Temperature needs the built-in optimizer; with any other "
+            "backend the store is planned by energy"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-temperature",
+        validation={"choices": MANAGED_LOAD_PLANNING_MODES},
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.storage_headroom_k",
+        field_type="float",
+        default=1.0,
+        section="managed_loads",
+        level="standard",
+        description=(
+            "When planned by temperature: how far above target the store may be heated "
+            "to bank cheap or free energy, in kelvin"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-temperature",
+        validation={"min": 0, "max": 30},
+        depends_on={"type": MANAGED_LOAD_THERMAL_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.exclusive_group",
+        field_type="str",
+        default="",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Loads that share one machine and cannot run at the same time - a heat pump "
+            "that heats the house and makes hot water. Give them the same name here and "
+            "they are never planned into the same slot. Leave empty for a load with an "
+            "appliance of its own"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-exclusive",
+        validation={"pattern": "^[a-z0-9_]{0,32}$"},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.efficiency_source",
+        field_type="select",
+        default="off",
+        section="managed_loads",
+        level="standard",
+        description=(
+            "Whether some hours do more with the same energy - a heat pump needs less "
+            "electricity when it is warmer outside. Off treats every hour alike. Cop "
+            "uses the load's own efficiency at each hour's air temperature (heated "
+            "stores). Ambient derives it from the outdoor forecast alone, for a load "
+            "with no model of its own. Pushed takes the 'efficiency' array sent with an "
+            "external energy budget"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-efficiency",
+        validation={"choices": MANAGED_LOAD_EFFICIENCY_SOURCES},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.efficiency_per_k",
+        field_type="float",
+        default=0.02,
+        section="managed_loads",
+        level="expert",
+        description=(
+            "For the ambient source: the share of efficiency lost per kelvin away from "
+            "the best hour. 0.02 is about what an air-source heat pump loses per kelvin "
+            "colder"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-efficiency",
+        validation={"min": 0, "max": 0.2},
+        depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
+        display_group="Operation",
+    ),
+    FieldDef(
+        key="managed_loads.efficiency_reference",
+        field_type="select",
+        default="warmest",
+        section="managed_loads",
+        level="expert",
+        description=(
+            "For the ambient source: which hour is best. Warmest for heating, coolest "
+            "for cooling"
+        ),
+        hot_reload=True,
+        help_url="config-managed-loads.html#managed-loads-efficiency",
+        validation={"choices": MANAGED_LOAD_EFFICIENCY_REFERENCES},
         depends_on={"type": MANAGED_LOAD_CONTINGENT_TYPES},
         display_group="Operation",
     ),
@@ -2683,7 +3307,6 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"type": MANAGED_LOAD_COVER_TYPES},
         display_group="Operation",
     ),
-
     # --- pushed data ---
     FieldDef(
         key="managed_loads.ttl_minutes",
@@ -2701,7 +3324,6 @@ _ALL_FIELDS: list[FieldDef] = [
         depends_on={"type": MANAGED_LOAD_EXTERNAL_TYPES},
         display_group="Pushed data",
     ),
-
     # --- fetched profile ---
     FieldDef(
         key="managed_loads.profile_source",

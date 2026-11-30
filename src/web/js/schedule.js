@@ -17,75 +17,60 @@ class ScheduleManager {
     }
 
     /**
-     * Converts 15-min interval data to hourly averages based on the base timestamp.
-     * @param {Array<number>} dataArray - Array of 15-min interval values.
-     * @param {string|Date} baseTimestamp - Timestamp of the first value (ISO string or Date).
-     * @returns {Array<number>} Array of hourly averages.
+     * Folds 15-min slots into hours, aggregating each hour with `reduceHour`.
+     *
+     * Two layouts arrive here. The control arrays (`ac_charge`,
+     * `discharge_allowed`, `dc_charge`) start at local midnight: pass
+     * `full = true` and every four slots from index 0 are one clock hour, so
+     * hour h is slots 4h..4h+3. The `result` arrays start at the current slot:
+     * with `full = false` the first hour takes only the quarters left in the
+     * hour of `baseTimestamp`, and full hours follow.
+     *
+     * @param {Array<number>} dataArray - 15-min slot values.
+     * @param {string|Date} baseTimestamp - when the first slot of a `result` array starts.
+     * @param {boolean} full - true for an array anchored at midnight.
+     * @param {function(Array<number>): number} reduceHour - aggregates one hour's slots.
+     * @returns {Array<number>} one value per hour.
      */
-    convertQuarterlyToHourly(dataArray, baseTimestamp, full = false) {
-        var baseTime = new Date(baseTimestamp);
-        var baseMinute = baseTime.getMinutes();
-        // How many quarters left in the current hour (including the current one)
-        var quartersLeft = Math.ceil((60 - baseMinute) / 15);
-
-        var hourlyData = [];
+    foldQuartersToHours(dataArray, baseTimestamp, full, reduceHour) {
         var i = 0;
-        if (full) {
-            // Always start grouping from midnight, every 4 slots = 1 hour
-            for (; i < dataArray.length; i += 4) {
-                var chunk = dataArray.slice(i, i + 4);
-                if (chunk.length > 0) {
-                    var avg = chunk.reduce((a, b) => a + b, 0) / chunk.length;
-                    hourlyData.push(avg);
-                }
-            }
-        } else {
-            // First hour: average over the remaining quarters in the current hour
+        var hourlyData = [];
+        if (!full) {
+            var baseMinute = new Date(baseTimestamp).getMinutes();
+            // How many quarters left in the current hour (including the current one)
+            var quartersLeft = Math.ceil((60 - baseMinute) / 15);
             if (quartersLeft > 0 && dataArray.length >= quartersLeft) {
-                var avg = dataArray.slice(0, quartersLeft).reduce((a, b) => a + b, 0) / quartersLeft;
-                hourlyData.push(avg);
+                hourlyData.push(reduceHour(dataArray.slice(0, quartersLeft)));
                 i = quartersLeft;
             }
-            // Process remaining full hours
-            for (; i < dataArray.length; i += 4) {
-                var chunk = dataArray.slice(i, i + 4);
-                if (chunk.length > 0) {
-                    var avg = chunk.reduce((a, b) => a + b, 0) / chunk.length;
-                    hourlyData.push(avg);
-                }
+        }
+        for (; i < dataArray.length; i += 4) {
+            var chunk = dataArray.slice(i, i + 4);
+            if (chunk.length > 0) {
+                hourlyData.push(reduceHour(chunk));
             }
         }
         return hourlyData;
     }
 
     /**
-     * Converts 15-min interval data to hourly sums based on the base timestamp.
-     * @param {Array<number>} dataArray - Array of 15-min interval values.
-     * @param {string|Date} baseTimestamp - Timestamp of the first value (ISO string or Date).
+     * Converts 15-min interval data to hourly averages.
+     * See foldQuartersToHours for `baseTimestamp` and `full`.
+     * @returns {Array<number>} Array of hourly averages.
+     */
+    convertQuarterlyToHourly(dataArray, baseTimestamp, full = false) {
+        return this.foldQuartersToHours(dataArray, baseTimestamp, full,
+            chunk => chunk.reduce((a, b) => a + b, 0) / chunk.length);
+    }
+
+    /**
+     * Converts 15-min interval data to hourly sums.
+     * See foldQuartersToHours for `baseTimestamp` and `full`.
      * @returns {Array<number>} Array of hourly sums.
      */
-    convertQuarterlyToHourlySum(dataArray, baseTimestamp) {
-        var baseTime = new Date(baseTimestamp);
-        var baseMinute = baseTime.getMinutes();
-        var quartersLeft = Math.ceil((60 - baseMinute) / 15);
-
-        var hourlyData = [];
-        var i = 0;
-        // First hour: sum over the remaining quarters in the current hour
-        if (quartersLeft > 0 && dataArray.length >= quartersLeft) {
-            var sum = dataArray.slice(0, quartersLeft).reduce((a, b) => a + b, 0);
-            hourlyData.push(sum);
-            i = quartersLeft;
-        }
-        // Process remaining full hours
-        for (; i < dataArray.length; i += 4) {
-            var chunk = dataArray.slice(i, i + 4);
-            if (chunk.length > 0) {
-                var sum = chunk.reduce((a, b) => a + b, 0);
-                hourlyData.push(sum);
-            }
-        }
-        return hourlyData;
+    convertQuarterlyToHourlySum(dataArray, baseTimestamp, full = false) {
+        return this.foldQuartersToHours(dataArray, baseTimestamp, full,
+            chunk => chunk.reduce((a, b) => a + b, 0));
     }
 
     /**
@@ -94,7 +79,6 @@ class ScheduleManager {
     showSchedule(data_request, data_response, data_controls, priceInfo = null) {
         //console.log("------- showSchedule -------");
         var serverTime = new Date(data_response["timestamp"]);
-        var currentHour = serverTime.getHours();
         var discharge_allowed = data_response["discharge_allowed"];
         var ac_charge = data_response["ac_charge"];
         var dc_charge = data_response["dc_charge"] || [];
@@ -107,6 +91,13 @@ class ScheduleManager {
 
         const time_frame_base = data_controls["used_time_frame_base"];
         const evopt_in_charge = data_controls["used_optimization_source"] === "evopt";
+        // The hourly slot the response was produced in - the table's row 0.
+        // After the quarter-hourly arrays are folded to hours below, every
+        // index into them is hour-based, so fold the slot the same way.
+        var currentHour = Math.floor(
+            ChartManager.payloadSlot(data_response, time_frame_base, serverTime)
+            * time_frame_base / 3600
+        );
 
         ac_charge = ac_charge.map((value, index) => value * max_charge_power_w);
         var priceData = data_response["result"]["Electricity_price"];
@@ -131,7 +122,8 @@ class ScheduleManager {
                 data_response["result"]["Einnahmen_Euro_pro_Stunde"],
                 data_response["timestamp"]
             );
-            // Transform ac_charge to hourly sums
+            // The control arrays start at midnight, unlike the result arrays
+            // above: fold them by clock hour, then index with currentHour.
             ac_charge = this.convertQuarterlyToHourlySum(
                 ac_charge,
                 data_response["timestamp"],
@@ -141,12 +133,14 @@ class ScheduleManager {
             // Transform discharge_allowed to hourly values (avg then round)
             discharge_allowed = this.convertQuarterlyToHourly(
                 discharge_allowed,
-                data_response["timestamp"]
+                data_response["timestamp"],
+                true
             ).map(val => val > 0 ? 1 : 0);
             // Transform dc_charge to hourly values (avg then round)
             dc_charge = this.convertQuarterlyToHourly(
                 dc_charge,
-                data_response["timestamp"]
+                data_response["timestamp"],
+                true
             ).map(val => val > 0 ? 1 : 0);
         }
 
@@ -158,17 +152,14 @@ class ScheduleManager {
         let adjustedForecastStartIndex = priceInfo ? priceInfo.forecast_start_index : null;
         
         if (adjustedForecastStartIndex !== null) {
-            const now = new Date();
-            const currentHour = now.getHours();
-            
             if (time_frame_base === 900) {
                 // Convert from quarterly (15-min) index to hourly index
                 // 4 quarterly slots = 1 hour, so divide by 4
                 adjustedForecastStartIndex = Math.floor(adjustedForecastStartIndex / 4);
             }
-            
-            // Adjust for current hour offset
-            // forecast_start_index is absolute (from midnight), schedule table shows relative hours (from now)
+
+            // forecast_start_index is absolute (from midnight); the table rows
+            // are relative to the response's hourly slot computed above.
             adjustedForecastStartIndex = Math.max(0, adjustedForecastStartIndex - currentHour);
         }
 

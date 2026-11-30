@@ -9,7 +9,9 @@ only needs one line: ``app.register_blueprint(config_bp)``.
 
 import json
 import logging
+import os
 import re
+from typing import Optional
 from flask import Blueprint, jsonify, request as flask_request, Response
 
 from .hot_reload import _coerce_bool
@@ -19,10 +21,33 @@ from .schema import (
     LEGACY_SENSOR_PLACEHOLDERS,
     LIST_SECTIONS,
     LOCATION_BASED_PV_SOURCES,
+    MANAGED_LOAD_COVER_TYPES,
     REMOTE_DATA_SOURCE_TYPES,
 )
 from .entity_probe import probe_entity
+from .merger import central_connections
+
+try:  # running from src/ as a script — src/ is on sys.path
+    from interfaces.evcc_entities import (
+        connection_for,
+        ha_entity_connection,
+    )
+except ImportError:  # imported as src.config_web (tests)
+    from ..interfaces.evcc_entities import (
+        connection_for,
+        ha_entity_connection,
+    )
 from .timeseries_probe import probe
+
+try:  # running from src/ as a script — src/ is on sys.path
+    from loads.presets import presets_as_json
+except ImportError:  # imported as src.config_web (tests)
+    from ..loads.presets import presets_as_json
+
+try:  # running from src/ as a script — src/ is on sys.path
+    from restart import RESTART
+except ImportError:  # imported as src.config_web (tests)
+    from ..restart import RESTART
 
 logger = logging.getLogger("__main__")
 
@@ -82,9 +107,15 @@ def get_schema():
             "hot_reload": f.hot_reload,
             "display_group": f.display_group,
         }
+        # Anchors a "Test connection" panel in the UI; absent on ordinary fields.
+        if f.timeseries_domain:
+            field_obj["timeseries_domain"] = f.timeseries_domain
         # Include description_map for fields that have dynamic descriptions
         if f.description_map:
             field_obj["description_map"] = f.description_map
+        # A note about the setup around the field; see FieldDef.notice_when.
+        if f.notice_when:
+            field_obj["notice_when"] = f.notice_when
         fields.append(field_obj)
 
     data = {
@@ -96,11 +127,15 @@ def get_schema():
         # them listed "default" and the other did not, so the wizard rendered the
         # installation fields for a source it then refused to save them for.
         "location_based_pv_sources": list(LOCATION_BASED_PV_SOURCES),
+        # What each managed-load type starts from. A field's default is the pool's -
+        # one FieldDef serves every heated store - so without these the form seeded a
+        # sauna with 28 C and a house with a pool's volume, and saved them.
+        "managed_load_presets": presets_as_json(),
     }
     # Use json.dumps with sort_keys=False to preserve SECTION_META insertion order
     response = Response(
         json.dumps(data, sort_keys=False, ensure_ascii=False),
-        mimetype="application/json"
+        mimetype="application/json",
     )
     return response
 
@@ -142,11 +177,13 @@ def get_section(section):
         entries = config.get(section, [])
         if not isinstance(entries, list):
             entries = []
-        return jsonify([
-            _mask_passwords_flat(entry, section=section)
-            for entry in entries
-            if isinstance(entry, dict)
-        ])
+        return jsonify(
+            [
+                _mask_passwords_flat(entry, section=section)
+                for entry in entries
+                if isinstance(entry, dict)
+            ]
+        )
 
     section_data = config.get(section, {})
     return jsonify(_mask_passwords_flat(section_data, section=section))
@@ -288,11 +325,16 @@ def update_config():
     blocking_deps = [d for d in unmet_deps if d.get("blocking", True)]
     advisories = [d for d in unmet_deps if not d.get("blocking", True)]
     if blocking_deps:
-        return jsonify({
-            "success": False,
-            "unmet_dependencies": blocking_deps,
-            "message": "Cannot save: required dependencies not configured"
-        }), 200
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "unmet_dependencies": blocking_deps,
+                    "message": "Cannot save: required dependencies not configured",
+                }
+            ),
+            200,
+        )
 
     before = _store.get_all()
     updates, changed_keys, restart_required, hot_reloaded = _classify_updates(data)
@@ -320,7 +362,8 @@ def update_config():
     _notify_changes(before, updates)
     if pruned:
         logger.info(
-            "[CONFIG] removed %d stored key(s) for entries the caller dropped", len(pruned)
+            "[CONFIG] removed %d stored key(s) for entries the caller dropped",
+            len(pruned),
         )
 
     # Persist restart-required fields for banner across reloads
@@ -371,6 +414,54 @@ def get_restart_required():
     return jsonify({"fields": fields})
 
 
+@config_bp.route("/restart", methods=["POST"])
+def restart_application():
+    """
+    Restart EOS Connect in place.
+
+    Deliberately on this blueprint rather than on the application's own routes:
+    ``config_bp`` is registered on the boot server too, so the restart is
+    reachable while a slow start is still running and while the application sits
+    in rescue mode after a failed one.  That is what closes the loop on #349 —
+    correct the setting that broke the start, press restart, come back up.
+
+    Answers immediately and tears down afterwards.  The response has to reach
+    the browser over a socket the teardown is about to close, so the ordering is
+    not a detail.
+
+    Pressed while the application is still starting, the restart is honoured as
+    soon as that start finishes rather than interrupting it halfway: the main
+    thread is building the interfaces at that point, and tearing down a
+    half-constructed application is not something worth getting right.
+    """
+    body = flask_request.get_json(silent=True) or {}
+    reason = str(body.get("reason") or "requested from the web interface")[:200]
+
+    if not RESTART.request(reason=reason, source="web interface"):
+        return (
+            jsonify(
+                {
+                    "status": "already_restarting",
+                    "error": "A restart is already under way.",
+                }
+            ),
+            409,
+        )
+
+    return (
+        jsonify(
+            {
+                "status": "restarting",
+                "pid": os.getpid(),
+                # The page polls this to tell "it is coming back" from "it never
+                # went away": the route only exists while a start is in progress.
+                "poll": "/api/boot/status",
+            }
+        ),
+        202,
+    )
+
+
 # ------------------------------------------------------------------
 # Export / Import
 # ------------------------------------------------------------------
@@ -397,6 +488,52 @@ def export_settings_dict() -> dict:
 def export_config():
     """Export current config as a flat JSON dict (for backup)."""
     return jsonify(export_settings_dict())
+
+
+@config_bp.route("/resolved", methods=["GET"])
+def resolved_config():
+    """Values the merge derives rather than stores (EVCC data source only).
+
+    Separate from ``/export`` on purpose: that one is the store, and doubles as
+    the backup payload. A derived value written into a backup comes back as a
+    user setting on restore and stops being derived.
+    """
+    return jsonify(_module.resolved_values())
+
+
+@config_bp.route("/resolved", methods=["POST"])
+def resolve_pending_config():
+    """The same answer, for a configuration that has not been saved yet.
+
+    The settings page edits a saved installation, so GET suffices there. The
+    setup wizard holds every answer until one final save: ask before that and
+    the store still describes the previous installation, so a field the wizard
+    should present as "EVCC provides this" looks unmanaged, and one it should
+    keep asking for looks managed.
+
+    Which of the two it is cannot be decided in the frontend. EVCC reports a
+    battery's SoC limits through a capability not every integration
+    implements - it is a fact about the site, readable only from the address
+    the user has just typed. So the question goes where the rule already
+    lives, rather than being reimplemented next to the caller.
+
+    Body: flat dot-keyed values, coerced through the schema and otherwise
+    treated exactly as a save would treat them - except that nothing is saved.
+    """
+    data = flask_request.get_json(silent=True) or {}
+    if not isinstance(data, dict):
+        return jsonify({"error": "expected an object of setting values"}), 400
+
+    pending = {}
+    for key, value in data.items():
+        field_def = _resolve_schema_key(key)
+        if field_def is None:
+            # Unknown keys are dropped rather than refused, the way a save
+            # drops them: a frontend may carry UI state alongside the answers.
+            continue
+        pending[key] = _coerce_value(field_def, value)
+
+    return jsonify(_module.resolve_pending(pending))
 
 
 @config_bp.route("/import", methods=["POST"])
@@ -461,9 +598,7 @@ def plan_settings(data: dict, mode: str = "merge") -> dict:
     """
     before = _store.get_all()
     valid_data, invalid, skipped = _classify_settings(data)
-    removed = (
-        _stale_keys(before, valid_data) if mode == "replace" else []
-    )
+    removed = _stale_keys(before, valid_data) if mode == "replace" else []
     changed = [k for k, v in valid_data.items() if k not in before or before[k] != v]
 
     restart_required = []
@@ -517,7 +652,9 @@ def apply_settings(data: dict, mode: str = "merge") -> dict:
     count = _store.set_batch(valid_data) if valid_data else 0
     _module.rebuild_config()
 
-    restart_required, hot_reloaded, changed = _replay_changes(before, valid_data, removed)
+    restart_required, hot_reloaded, changed = _replay_changes(
+        before, valid_data, removed
+    )
 
     # Persist restart-required fields so the banner survives a page reload, matching
     # what update_config() does after a normal save.
@@ -700,6 +837,7 @@ def _pending_pv_installation_count(data: dict, current_config: dict) -> int:
     touches installation 0 must not read as "there is one installation" when the store
     already holds two.
     """
+
     def _indices(keys):
         found = set()
         for key in keys:
@@ -714,8 +852,53 @@ def _pending_pv_installation_count(data: dict, current_config: dict) -> int:
 
     # A whole list can also arrive under the bare key, and the merged config always
     # exposes one.
-    listed = data["pv_forecast"] if "pv_forecast" in data else current_config.get("pv_forecast")
+    listed = (
+        data["pv_forecast"]
+        if "pv_forecast" in data
+        else current_config.get("pv_forecast")
+    )
     return len(listed or [])
+
+
+def _get_managed_loads_entries(data: dict, current_config: dict) -> list[dict]:
+    """
+    Extract managed_loads entries from incoming data and current config.
+
+    Returns a list of dicts, one per managed load entry, merging incoming changes
+    with stored values so the dependency check sees the full picture.
+    """
+    entries = []
+
+    # Collect indices from both data and current config
+    indices = set()
+    for key in data:
+        parts = key.split(".")
+        if len(parts) >= 3 and parts[0] == "managed_loads" and parts[1].isdigit():
+            indices.add(int(parts[1]))
+
+    current_loads = current_config.get("managed_loads", [])
+    if isinstance(current_loads, list):
+        for idx in range(len(current_loads)):
+            indices.add(idx)
+
+    # Build merged entries
+    for idx in sorted(indices):
+        entry = {}
+
+        # Start with current config value if it exists
+        if isinstance(current_loads, list) and idx < len(current_loads):
+            entry.update(current_loads[idx])
+
+        # Override with incoming data
+        for key in data:
+            parts = key.split(".")
+            if len(parts) == 3 and parts[0] == "managed_loads" and parts[1] == str(idx):
+                entry[parts[2]] = data[key]
+
+        if entry:
+            entries.append(entry)
+
+    return entries
 
 
 def _check_dependencies(data: dict) -> list[dict]:
@@ -750,12 +933,15 @@ def _check_dependencies(data: dict) -> list[dict]:
         return val
 
     def touches(*keys):
-        """Whether the request sets any of *keys* — including indexed pv_forecast."""
+        """Whether the request sets any of *keys* — including indexed pv_forecast and managed_loads."""
         for key in keys:
             if key in data:
                 return True
-            if key == "pv_forecast" and any(
-                k.startswith("pv_forecast.") for k in data
+            # Special handling for list-based sections that use indexed keys
+            if key == "pv_forecast" and any(k.startswith("pv_forecast.") for k in data):
+                return True
+            if key == "managed_loads" and any(
+                k.startswith("managed_loads.") for k in data
             ):
                 return True
         return False
@@ -767,15 +953,18 @@ def _check_dependencies(data: dict) -> list[dict]:
         ("pv_forecast_source.source", "PV source"),
         ("inverter.type", "inverter controller"),
         ("price.source", "price source"),
+        ("data_source.type", "data source"),
     ):
         if get_value(field) == "evcc" and touches(field, "evcc.url"):
             if _evcc_url_unconfigured(get_value("evcc.url")):
-                dependencies.append({
-                    "field": field,
-                    "reason": f"EVCC selected as {label} but EVCC URL is not configured",
-                    "requires": "evcc.url",
-                    "blocking": True,
-                })
+                dependencies.append(
+                    {
+                        "field": field,
+                        "reason": f"EVCC selected as {label} but EVCC URL is not configured",
+                        "requires": "evcc.url",
+                        "blocking": True,
+                    }
+                )
 
     pv_source = get_value("pv_forecast_source.source")
 
@@ -784,28 +973,34 @@ def _check_dependencies(data: dict) -> list[dict]:
         "pv_forecast_source.source", "pv_forecast_source.resource_id"
     ):
         resource_id = get_value("pv_forecast_source.resource_id")
-        if not resource_id or (isinstance(resource_id, str) and not resource_id.strip()):
-            dependencies.append({
-                "field": "pv_forecast_source.resource_id",
-                "reason": (
-                    f"{pv_source.capitalize()} selected as PV source but "
-                    "Resource ID/Installation ID is not configured"
-                ),
-                "requires": "pv_forecast_source.resource_id",
-                "blocking": True,
-            })
+        if not resource_id or (
+            isinstance(resource_id, str) and not resource_id.strip()
+        ):
+            dependencies.append(
+                {
+                    "field": "pv_forecast_source.resource_id",
+                    "reason": (
+                        f"{pv_source.capitalize()} selected as PV source but "
+                        "Resource ID/Installation ID is not configured"
+                    ),
+                    "requires": "pv_forecast_source.resource_id",
+                    "blocking": True,
+                }
+            )
 
     # Location-based sources forecast from coordinates, so they need an installation.
     if pv_source in LOCATION_BASED_PV_SOURCES and touches(
         "pv_forecast_source.source", "pv_forecast"
     ):
         if _pending_pv_installation_count(data, current_config) == 0:
-            dependencies.append({
-                "field": "pv_forecast",
-                "reason": "Location-based PV source selected but no PV installations configured",
-                "requires": "pv_forecast.0.lat",  # Indicate at least one entry needed
-                "blocking": True,
-            })
+            dependencies.append(
+                {
+                    "field": "pv_forecast",
+                    "reason": "Location-based PV source selected but no PV installations configured",
+                    "requires": "pv_forecast.0.lat",  # Indicate at least one entry needed
+                    "blocking": True,
+                }
+            )
 
     # A remote data source with nothing to read from it. Deliberately advisory: an
     # empty sensor is a *supported* state — the interfaces fall back to the built-in
@@ -822,16 +1017,42 @@ def _check_dependencies(data: dict) -> list[dict]:
             if key in data:
                 continue
             if _sensor_unconfigured(get_value(key)):
-                dependencies.append({
-                    "field": key,
-                    "reason": (
-                        f"{get_value('data_source.type')} selected as data source, but "
-                        f"the {label.lower()} sensor is not set — that data stays on "
-                        f"the built-in fallback until you set it under Settings > {label}"
-                    ),
-                    "requires": key,
-                    "blocking": False,
-                })
+                dependencies.append(
+                    {
+                        "field": key,
+                        "reason": (
+                            f"{get_value('data_source.type')} selected as data source, but "
+                            f"the {label.lower()} sensor is not set — that data stays on "
+                            f"the built-in fallback until you set it under Settings > {label}"
+                        ),
+                        "requires": key,
+                        "blocking": False,
+                    }
+                )
+
+    # Managed loads season validation: season fields only apply to pool_heatpump type
+    if touches("managed_loads"):
+        managed_loads = _get_managed_loads_entries(data, current_config)
+        for idx, entry in enumerate(managed_loads):
+            load_type = entry.get("type")
+            season_start = entry.get("season_start", "")
+            season_end = entry.get("season_end", "")
+
+            # Only validate if this load has non-empty season values
+            if (
+                season_start or season_end
+            ) and load_type not in MANAGED_LOAD_COVER_TYPES:
+                dependencies.append(
+                    {
+                        "field": f"managed_loads.{idx}.season_start",
+                        "reason": (
+                            f"Load '{entry.get('name', f'#{idx}')}' (type: {load_type}) does not support seasons. "
+                            "Seasons only apply to pool heatpump loads."
+                        ),
+                        "requires": f"managed_loads.{idx}.type",
+                        "blocking": True,
+                    }
+                )
 
     return dependencies
 
@@ -839,25 +1060,26 @@ def _check_dependencies(data: dict) -> list[dict]:
 # Config keys that make a timeseries probe worthwhile. Saving anything else must not
 # trigger a network round-trip, so an unrelated setting change stays fast and cannot be
 # blocked by a momentarily unreachable endpoint.
+def _timeseries_keys(section, prefix):
+    """The seven config keys a timeseries domain is wired through."""
+    return {
+        f"{section}.{prefix}{suffix}"
+        for suffix in (
+            "source",
+            "data_url",
+            "data_path",
+            "data_token",
+            "value_unit",
+            "use_ha_central_data_source",
+            "ha_sensor_name",
+        )
+    }
+
+
 _TIMESERIES_PROBE_TRIGGERS = {
-    "price": {
-        "price.source",
-        "price.data_url",
-        "price.data_path",
-        "price.data_token",
-        "price.value_unit",
-        "price.use_ha_central_data_source",
-        "price.ha_sensor_name",
-    },
-    "pv": {
-        "pv_forecast_source.source",
-        "pv_forecast_source.data_url",
-        "pv_forecast_source.data_path",
-        "pv_forecast_source.data_token",
-        "pv_forecast_source.value_unit",
-        "pv_forecast_source.use_ha_central_data_source",
-        "pv_forecast_source.ha_sensor_name",
-    },
+    "price": _timeseries_keys("price", ""),
+    "pv": _timeseries_keys("pv_forecast_source", ""),
+    "feed_in": _timeseries_keys("price", "feed_in_"),
 }
 
 # The shared data source only feeds a domain that opted into central mode, so it may
@@ -865,9 +1087,13 @@ _TIMESERIES_PROBE_TRIGGERS = {
 # PV endpoint block an unrelated edit of the Home Assistant URL.
 _CENTRAL_DATA_SOURCE_TRIGGERS = {"data_source.url", "data_source.access_token"}
 
+# domain -> (section, key prefix within the section, default sensor, default unit).
+# The feed-in fields live in the price section under a feed_in_ prefix, which is
+# why the prefix is part of the spec rather than an assumption.
 _TIMESERIES_DOMAIN_SECTIONS = {
-    "price": ("price", "sensor.grid_prices", "EUR/kWh"),
-    "pv": ("pv_forecast_source", "sensor.pv_forecast", "W"),
+    "price": ("price", "", "sensor.grid_prices", "EUR/kWh"),
+    "pv": ("pv_forecast_source", "", "sensor.pv_forecast", "W"),
+    "feed_in": ("price", "feed_in_", "sensor.feed_in_prices", "EUR/kWh"),
 }
 
 
@@ -914,6 +1140,7 @@ def _raw_value_getter(data: dict):
     that 401s at runtime. Falling back to the schema default instead keeps this
     resolution honest for exactly those two keys.
     """
+
     def get_raw(key):
         if key in data:
             return data[key]
@@ -934,7 +1161,8 @@ def _resolve_timeseries_config(domain: str, data: dict, get_value) -> dict:
     from the shared data_source plus the sensor entity, so the probe tests exactly
     what the interface will later fetch.
     """
-    section, default_sensor, default_unit = _TIMESERIES_DOMAIN_SECTIONS[domain]
+    section, prefix, default_sensor, default_unit = _TIMESERIES_DOMAIN_SECTIONS[domain]
+    base = f"{section}.{prefix}"
     get_raw = _raw_value_getter(data)
 
     def merger_style(key, default):
@@ -944,27 +1172,41 @@ def _resolve_timeseries_config(domain: str, data: dict, get_value) -> dict:
 
     # Coerced, not truthiness-tested: pre-flight runs before _coerce_value, so a REST
     # client sending the string "false" would otherwise take the central-HA branch.
-    if _coerce_bool(get_value(f"{section}.use_ha_central_data_source")):
-        ds_url = get_value("data_source.url") or ""
-        sensor = merger_style(f"{section}.ha_sensor_name", default_sensor)
-        # Built exactly as merger._apply_central_ha_data_source builds it — including
-        # the absence of rstrip and the empty-string passthrough — so the probe can
-        # never pass on a URL the running interface would fetch differently.
+    # Resolved exactly as merger._apply_central_ha_data_source resolves it —
+    # including the EVCC detour, the absence of rstrip and the empty-string
+    # passthrough — so the probe can never pass on a URL the running interface
+    # would fetch differently. It did exactly that once: the merger learnt to
+    # send EVCC sites to the supplementary connection and this mirror was left
+    # behind, so the Test button reported on an address nothing reads from.
+    # (The duplication itself is the next commit.)
+    central = _coerce_bool(get_value(f"{base}use_ha_central_data_source"))
+    ds_url, ds_token = "", ""
+    if central:
+        conn = ha_entity_connection(*_central_connections(get_value))
+        if conn is None:
+            # The merger warns and moves on without touching the domain's own
+            # fields, so central mode is effectively off here.
+            central = False
+        else:
+            ds_url, ds_token = conn.url, conn.access_token
+
+    if central:
+        sensor = merger_style(f"{base}ha_sensor_name", default_sensor)
         data_url = f"{ds_url}/api/states/{sensor}" if ds_url else ""
-        data_token = get_value("data_source.access_token") or ""
-        sensor_field = f"{section}.ha_sensor_name"
-        resource_label = sensor or f"{section}.ha_sensor_name"
+        data_token = ds_token
+        sensor_field = f"{base}ha_sensor_name"
+        resource_label = sensor or f"{base}ha_sensor_name"
     else:
-        data_url = get_raw(f"{section}.data_url") or ""
-        data_token = get_raw(f"{section}.data_token") or ""
-        sensor_field = f"{section}.data_url"
+        data_url = get_raw(f"{base}data_url") or ""
+        data_token = get_raw(f"{base}data_token") or ""
+        sensor_field = f"{base}data_url"
         resource_label = data_url
 
     return {
         "data_url": data_url,
-        "data_path": get_value(f"{section}.data_path") or "attributes.data",
+        "data_path": get_value(f"{base}data_path") or "attributes.data",
         "data_token": data_token,
-        "value_unit": get_value(f"{section}.value_unit") or default_unit,
+        "value_unit": get_value(f"{base}value_unit") or default_unit,
         "sensor_field": sensor_field,
         "resource_label": resource_label,
     }
@@ -1012,17 +1254,28 @@ def _probe_timeseries_domain(domain: str, data: dict, get_value) -> dict:
     config = _module.get_config() or {}
     time_zone = config.get("time_zone", "UTC")
     time_frame_base = _effective_time_frame_base(get_value)
-    result = probe(
-        domain,
-        resolved["data_url"],
-        resolved["data_path"],
-        resolved["data_token"],
-        resolved["value_unit"],
-        time_zone,
-        resource_label=resolved["resource_label"],
-        time_frame_base=time_frame_base,
-        installed_power_w=_installed_pv_power_w(config) if domain == "pv" else 0,
-    )
+    try:
+        result = probe(
+            domain,
+            resolved["data_url"],
+            resolved["data_path"],
+            resolved["data_token"],
+            resolved["value_unit"],
+            time_zone,
+            resource_label=resolved["resource_label"],
+            time_frame_base=time_frame_base,
+            installed_power_w=_installed_pv_power_w(config),
+        )
+    except Exception:  # pylint: disable=broad-exception-caught
+        # The endpoint promises HTTP 200 with a finding in both directions, and
+        # served errors must not carry exception text - that goes to the log.
+        logger.exception("[CONFIG-API] timeseries probe failed unexpectedly")
+        return {
+            "ok": False,
+            "error": (
+                "The test failed unexpectedly - the EOS Connect log has the " "details."
+            ),
+        }
     # In central-HA mode the actionable field is the sensor name, not the derived URL.
     if not result.get("ok") and result.get("field", "").endswith(".data_url"):
         result["field"] = resolved["sensor_field"]
@@ -1042,14 +1295,19 @@ def _check_timeseries_preflight(data: dict) -> list[dict]:
     errors = []
     get_value = _effective_value_getter(data)
 
-    for domain, (section, _sensor, _unit) in _TIMESERIES_DOMAIN_SECTIONS.items():
-        if get_value(f"{section}.source") != "timeseries":
+    for domain, (
+        section,
+        prefix,
+        _sensor,
+        _unit,
+    ) in _TIMESERIES_DOMAIN_SECTIONS.items():
+        if get_value(f"{section}.{prefix}source") != "timeseries":
             continue
 
         own_keys_touched = bool(_TIMESERIES_PROBE_TRIGGERS[domain] & data.keys())
         central_touched = bool(
             _CENTRAL_DATA_SOURCE_TRIGGERS & data.keys()
-        ) and _coerce_bool(get_value(f"{section}.use_ha_central_data_source"))
+        ) and _coerce_bool(get_value(f"{section}.{prefix}use_ha_central_data_source"))
         if not (own_keys_touched or central_touched):
             continue
 
@@ -1083,9 +1341,28 @@ def _check_timeseries_preflight(data: dict) -> list[dict]:
             )
             continue
 
+        if result.get("stale"):
+            # The source answered and parsed, but its series does not reach the
+            # optimization window. That is a data problem, not a configuration
+            # one — the window is judged against local midnight TODAY, so an
+            # untouched config that saved yesterday would start failing this
+            # morning and the user could not edit their way out of it. The
+            # tester still shows it red and the interface still falls back.
+            logger.info(
+                "[ConfigAPI] Timeseries pre-flight: the %s series misses the "
+                "current window: %s",
+                domain,
+                result.get("error"),
+            )
+            continue
+
         errors.append(
             {
-                "key": result.get("field", f"{section}.data_url"),
+                # Fall back to the DOMAIN's own URL field, not the section's:
+                # for feed-in that is price.feed_in_data_url, and reporting
+                # against price.data_url pointed the user at the grid-price
+                # field instead.
+                "key": result.get("field", f"{section}.{prefix}data_url"),
                 "error": result.get("error", "Timeseries check failed."),
             }
         )
@@ -1100,7 +1377,7 @@ def test_timeseries():
 
     Body: optional flat dot-notation keys (as for PUT /), so the UI can test values
     the user has typed but not yet saved. Anything absent falls back to the stored
-    config. ``domain`` selects "price" (default) or "pv".
+    config. ``domain`` selects "price" (default), "pv" or "feed_in".
 
     Returns 200 with the probe result in both the success and the failure case — a
     source that does not answer is a finding, not a server error.
@@ -1111,7 +1388,15 @@ def test_timeseries():
 
     domain = data.pop("domain", "price")
     if domain not in _TIMESERIES_DOMAIN_SECTIONS:
-        return jsonify({"error": "domain must be 'price' or 'pv'"}), 400
+        return (
+            jsonify(
+                {
+                    "error": "domain must be one of: "
+                    + ", ".join(sorted(_TIMESERIES_DOMAIN_SECTIONS))
+                }
+            ),
+            400,
+        )
 
     get_value = _effective_value_getter(data)
     return jsonify(_probe_timeseries_domain(domain, data, get_value)), 200
@@ -1138,7 +1423,7 @@ def test_entity():
         return jsonify({"error": "key must name a sensor field"}), 400
 
     get_value = _effective_value_getter(data)
-    source, url, token, ssl_ignore = _entity_probe_connection(key, get_value)
+    source, url, token, ssl_ignore = _entity_probe_connection(key, get_value, data)
     result = probe_entity(
         source,
         get_value(key),
@@ -1149,7 +1434,31 @@ def test_entity():
     return jsonify(result), 200
 
 
-def _entity_probe_connection(key: str, get_value):
+def _central_connections(get_value):
+    """The two data source connections, read through *get_value*.
+
+    ``central_connections`` takes a settings mapping; the API resolves values one
+    key at a time so a pending request body can win over the store. This bridges
+    the two without either side growing its own copy of the rule.
+    """
+    return central_connections(
+        {
+            f"data_source.{name}": get_value(f"data_source.{name}")
+            for name in (
+                "type",
+                "url",
+                "access_token",
+                "ssl_ignore",
+                "supplementary_type",
+                "supplementary_url",
+                "supplementary_access_token",
+                "supplementary_ssl_ignore",
+            )
+        }
+    )
+
+
+def _entity_probe_connection(key: str, get_value, data: Optional[dict] = None):
     """
     The connection the interface behind *key* actually reads through.
 
@@ -1157,6 +1466,13 @@ def _entity_probe_connection(key: str, get_value):
     _apply_data_source_inheritance``), but ``pv_autoscaling`` can opt out of it and
     carry its own host and token. Probing ``data_source.*`` for that one would test a
     connection it never uses, and report a working entity as missing — or the reverse.
+
+    When EVCC is the data source, a field whose value is an ordinary entity id
+    (``sensor.*`` — the battery temperature is the recurring case) reads through
+    the supplementary connection instead: EVCC has no /api/states endpoint, so
+    probing it with an HA entity id would report a working sensor as missing.
+    Everything else goes to EVCC, at the address the merge resolved rather than
+    whichever of the two copies the store happens to hold.
 
     Returns ``(source, url, access_token, ssl_ignore)``.
     """
@@ -1171,6 +1487,28 @@ def _entity_probe_connection(key: str, get_value):
             get_value("pv_autoscaling.access_token"),
             bool(get_value("pv_autoscaling.ssl_ignore")),
         )
+
+    ds_type = get_value("data_source.type")
+    if ds_type == "evcc":
+        sensor_name = str(get_value(key) or "").strip()
+        # Which connection answers this name is evcc_entities.connection_for -
+        # the same rule the interfaces follow, so "the test passed" keeps
+        # meaning "the interface will read the same value".
+        conn = connection_for(sensor_name, *_central_connections(get_value))
+        if conn is not None and conn.src != "evcc":
+            return (conn.src, conn.url, conn.access_token, conn.ssl_ignore)
+        if conn is not None:
+            # A URL in the request body is the one being tried out; otherwise
+            # the resolved address, because the stored data_source.url may be a
+            # leftover default while the evcc section carries the real one.
+            typed = str((data or {}).get("data_source.url", "") or "").strip()
+            resolved = _module.resolved_values().get("data_source.url", "")
+            return (
+                "evcc",
+                typed or resolved or get_value("data_source.url"),
+                "",
+                bool(get_value("data_source.ssl_ignore")),
+            )
 
     return (
         get_value("data_source.type"),
@@ -1215,14 +1553,17 @@ def _validate_price_arrays(data: dict) -> list[dict]:
         )
 
         # If not provided or empty, that's an error
-        if not fixed_24h_array or (isinstance(fixed_24h_array, str) and
-                                   not fixed_24h_array.strip()):
-            errors.append({
-                "key": "price.fixed_24h_array",
-                "error": (
-                    "fixed_24h_array is required when price source is 'fixed_24h'"
-                )
-            })
+        if not fixed_24h_array or (
+            isinstance(fixed_24h_array, str) and not fixed_24h_array.strip()
+        ):
+            errors.append(
+                {
+                    "key": "price.fixed_24h_array",
+                    "error": (
+                        "fixed_24h_array is required when price source is 'fixed_24h'"
+                    ),
+                }
+            )
             return errors  # Return early to avoid redundant errors
 
         # Validate format only if we have data
@@ -1235,19 +1576,23 @@ def _validate_price_arrays(data: dict) -> list[dict]:
                     float(v)
                 # Check count
                 if len(values) != 24:
-                    errors.append({
-                        "key": "price.fixed_24h_array",
-                        "error": (
-                            f"Must contain exactly 24 comma-separated values, "
-                            f"got {len(values)}"
-                        )
-                    })
+                    errors.append(
+                        {
+                            "key": "price.fixed_24h_array",
+                            "error": (
+                                f"Must contain exactly 24 comma-separated values, "
+                                f"got {len(values)}"
+                            ),
+                        }
+                    )
             except ValueError as exc:
                 logger.debug("[ConfigWeb] fixed_24h_array is not parseable: %s", exc)
-                errors.append({
-                    "key": "price.fixed_24h_array",
-                    "error": "Array must contain numeric values only"
-                })
+                errors.append(
+                    {
+                        "key": "price.fixed_24h_array",
+                        "error": "Array must contain numeric values only",
+                    }
+                )
 
     return errors
 
@@ -1306,17 +1651,36 @@ def _dependency_met(field_def, data: dict, current_config: dict, key: str = "") 
 
     Mirrors ``_isDependencyMet`` in the frontend: a ``depends_on`` entry is satisfied
     when the governing key holds one of the listed values, or — for ``"!empty"`` — any
-    value at all. *key* is the concrete key being validated, which is what lets a
+    value at all, or — for a ``"!"``-prefixed value — anything but that value.
+    *key* is the concrete key being validated, which is what lets a
     relative dependency find the entry it belongs to.
     """
     if not field_def.depends_on:
         return True
+    return _conditions_met(field_def.depends_on, data, current_config, key)
 
-    for dep_key, allowed in field_def.depends_on.items():
+
+def _conditions_met(
+    conditions: dict, data: dict, current_config: dict, key: str = ""
+) -> bool:
+    """Whether every entry of a depends_on-shaped condition holds.
+
+    Shared with ``notice_when``: a notice that decided its own conditions would
+    drift away from the rule that governs whether the field is shown at all.
+    ``config.js:_conditionsMet`` and ``wizard.js:_conditionsMet`` are the other
+    two implementations of these same three cases.
+    """
+    for dep_key, allowed in (conditions or {}).items():
         current = _dependency_value(dep_key, key, data, current_config)
 
         if allowed == "!empty":
             if not current:
+                return False
+        elif isinstance(allowed, str) and allowed.startswith("!") and len(allowed) > 1:
+            # Negative match: "the field applies while the governing key does not
+            # hold this value" — how evcc.url steps aside once data_source.type
+            # already points at EVCC and the Data Source page carries the input.
+            if str(current) == allowed[1:]:
                 return False
         elif isinstance(allowed, list):
             if not any(str(a) == str(current) for a in allowed):
@@ -1389,7 +1753,9 @@ def _validate_single(field_def, value) -> str:
     try:
         value = _coerce_value(field_def, value)
     except (TypeError, ValueError) as exc:
-        logger.debug("[ConfigWeb] Value for '%s' will not coerce: %s", field_def.key, exc)
+        logger.debug(
+            "[ConfigWeb] Value for '%s' will not coerce: %s", field_def.key, exc
+        )
         return _type_error_message(field_def)
 
     # Choices

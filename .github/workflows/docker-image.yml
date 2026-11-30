@@ -7,11 +7,15 @@ on:
   #   branches: [ "main" ]
   workflow_dispatch: # allows manual triggering of the workflow
 
+# Creates a GitHub release with the image attached, which needs contents: write.
+permissions:
+  contents: write
+
 jobs:
 
   build:
 
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
     - uses: actions/checkout@v6
